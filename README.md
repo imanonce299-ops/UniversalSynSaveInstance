@@ -1,27 +1,28 @@
-# UniversalSynSaveInstance
+# PLEASE USE https://github.com/luau/UniversalSynSaveInstance
 
-This repository preserves a snapshot of Universal Syn SaveInstance, a Luau project that serializes Roblox instances into Roblox file formats. It was imported from an archive, so its Git history starts with that import.
+# Loadstring
 
-## Export a selection from Roblox Studio
+```lua
+local Params = {
+ RepoURL = "https://raw.githubusercontent.com/rbxlx/UniversalSynSaveInstance/main/",
+ SSI = "saveinstance",
+}
+local synsaveinstance = loadstring(game:HttpGet(Params.RepoURL .. Params.SSI .. ".luau", true), Params.SSI)()
+local Options = {} -- Documentation here https://luau.github.io/UniversalSynSaveInstance/api/SynSaveInstance
+synsaveinstance(Options)
+```
 
-The [Studio export plugin](Studio/ExportSelection.server.luau) saves the objects you select in Explorer to a local model file using Studio’s built-in exporter.
 
-1. In a blank Studio place, create a Script in **ServerStorage** and paste in the [plugin source](Studio/ExportSelection.server.luau).
-2. Select that Script in Explorer and choose **Plugins → Save as Local Plugin**. Once saved, remove the setup Script from ServerStorage.
-3. Open the place you want to export from. In Edit mode, select one or more objects in Explorer and click **Plugins → Instance Export → Export Selection**. Choose where to save the model in the dialog.
 
-For a copy of the entire place, use Studio’s **File → Save to File**. See the [Roblox guide to Studio plugins](https://create.roblox.com/docs/studio/plugins) for local installation details.
+# 💖 Support Us & Our Work
 
-## Files
+<a href='https://ko-fi.com/M4M1JNH5G' target='_blank'><img height='36' style='border:0px;height:36px;' src='https://storage.ko-fi.com/cdn/kofi2.png?v=3' border='0' alt='Buy Me a Coffee at ko-fi.com' title='KO-FI' /></a>
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/M4M1JNH5G "KO-FI")
+<br />
+[![ko-fi](https://user-images.githubusercontent.com/95628489/231759262-25661006-b7ca-4967-a79d-2b465cd9575a.png)](https://ko-fi.com/M4M1JNH5G "KO-FI QR-CODE")
 
-- [`saveinstance.luau`](saveinstance.luau) — Main Luau implementation.
-- [`saveinstance.lua`](saveinstance.lua) — Legacy loader that refers to an upstream URL.
-- [`Tools/`](Tools/) — Development utilities and reference dumps.
-- [`TODO/`](TODO/) — Draft property patches.
-- [`moonwave.toml`](moonwave.toml) — Configuration for the upstream documentation site.
+# DISCORD SERVER:<br />
 
-## Upstream and license
+<https://discord.com/invite/wx4ThpAsmw> **/** <https://discord.gg/wx4ThpAsmw><br />
+[<img src="https://discordapp.com/api/guilds/1022465460517740654/widget.png?style=banner2" alt="Our Official Discord Server!"></img>](https://discord.com/invite/wx4ThpAsmw)<br />
 
-Universal Syn SaveInstance was created by its upstream contributors. The original README pointed to [the upstream repository](https://github.com/luau/UniversalSynSaveInstance) and [its API reference](https://luau.github.io/UniversalSynSaveInstance/api/SynSaveInstance). Both links returned 404 when checked on 28 November 2026.
-
-The snapshot includes the [GNU Affero General Public License v3.0](LICENSE).
