@@ -31,6 +31,165 @@ local function arrayToDict(t, mixedMode, valueOverride, typeStrict)
 	return tmp
 end
 
+-- BEGIN SOURCE FORMATTER
+-- Only leading whitespace outside literals/comments is changed. This deliberately
+-- keeps existing line breaks and token spelling rather than guessing statement boundaries.
+local function formatLuauSource(source)
+	local lines, tokens, protected = {}, {}, {}
+	local line, position, length = 1, 1, #source
+	local function consume(finish, literal)
+		local chunk = string.sub(source, position, finish)
+		for _ in string.gmatch(chunk, "\n") do
+			line = line + 1
+			if literal then
+				protected[line] = true
+			end
+		end
+		position = finish + 1
+	end
+	local function longBracket(start)
+		local finish = start + 1
+		while string.sub(source, finish, finish) == "=" do
+			finish = finish + 1
+		end
+		if string.sub(source, start, start) == "[" and string.sub(source, finish, finish) == "[" then
+			return string.sub(source, start + 1, finish - 1)
+		end
+	end
+	while position <= length do
+		local char = string.sub(source, position, position)
+		local pair = string.sub(source, position, position + 1)
+		if char == "`" then
+			-- Interpolation can contain nested strings and arbitrary expressions.
+			-- Leave these scripts untouched instead of misreading their boundaries.
+			return source
+		elseif pair == "--" or char == "[" and longBracket(position) ~= nil then
+			local start = pair == "--" and position + 2 or position
+			local equals = longBracket(start)
+			if equals then
+				local close = "]" .. equals .. "]"
+				local finish = string.find(source, close, start + #equals + 2, true)
+				if not finish then
+					return source
+				end
+				consume(finish + #close - 1, true)
+			else
+				consume((string.find(source, "\n", start, true) or (length + 1)) - 1, false)
+			end
+		elseif char == '"' or char == "'" then
+			local finish = position + 1
+			while finish <= length do
+				local nextChar = string.sub(source, finish, finish)
+				if nextChar == "\\" then
+					finish = finish + 2
+				elseif nextChar == char then
+					break
+				else
+					finish = finish + 1
+				end
+			end
+			if finish > length then
+				return source
+			end
+			consume(finish, true)
+		elseif string.match(char, "%s") then
+			consume(position, false)
+		else
+			local token = char
+			if string.match(char, "[%a_]") then
+				local _, finish = string.find(source, "[%a_][%w_]*", position)
+				token = string.sub(source, position, finish)
+			end
+			tokens[line] = tokens[line] or {}
+			table.insert(tokens[line], token)
+			consume(position + #token - 1, false)
+		end
+	end
+
+	local stack = {}
+	local closing = { [")"] = "(", ["]"] = "[", ["}"] = "{" }
+	local function pop(expected)
+		if stack[#stack] ~= expected then
+			error("Unbalanced source")
+		end
+		table.remove(stack)
+	end
+	local start, lineNumber = 1, 1
+	repeat
+		local finish = string.find(source, "\n", start, true)
+		local raw = string.sub(source, start, finish and finish - 1 or length)
+		local lineTokens = tokens[lineNumber] or {}
+		local indent = #stack
+		local leading = true
+		for index, token in ipairs(lineTokens) do
+			local isClose = closing[token] or token == "end" or token == "until"
+			if isClose then
+				if token == "end" then
+					pop("block")
+				elseif token == "until" then
+					pop("repeat")
+				else
+					pop(closing[token])
+				end
+				if leading then
+					indent = math.max(0, indent - 1)
+				end
+			elseif token == "else" or token == "elseif" then
+				if stack[#stack] ~= "block" then
+					error("Unbalanced branch")
+				end
+				if index == 1 then
+					indent = math.max(0, indent - 1)
+				end
+				if token == "elseif" then
+					pop("block") -- its `then` reopens the same level
+				end
+				leading = false
+			else
+				-- Luau conditional expressions have no closing `end`. Preserve
+				-- the source when an `if` occurs in an expression position.
+				if token == "if" and index ~= 1 then
+					return source
+				end
+				if token == "then" or token == "do" or token == "function" then
+					table.insert(stack, "block")
+				elseif token == "repeat" then
+					table.insert(stack, "repeat")
+				elseif token == "(" or token == "[" or token == "{" then
+					table.insert(stack, token)
+				end
+				leading = false
+			end
+		end
+		if not protected[lineNumber] then
+			local content = string.gsub(raw, "^[ \t]*", "")
+			raw = (content == "" or content == "\r") and content or string.rep("\t", indent) .. content
+		end
+		table.insert(lines, raw)
+		start = finish and finish + 1 or length + 1
+		lineNumber = lineNumber + 1
+	until not finish
+	if #stack ~= 0 then
+		return source
+	end
+	return table.concat(lines, "\n")
+end
+
+local function formatScriptSource(source, formatter, instance)
+	if not formatter then
+		return source
+	end
+	local callback = formatter == true and formatLuauSource or formatter
+	local ok, formatted = pcall(callback, source, instance)
+	if ok and type(formatted) == "string" and (formatted ~= "" or source == "") then
+		return formatted
+	end
+	warn("UniversalSynSaveInstance: source formatting failed; keeping original source", instance)
+	return source
+end
+-- END SOURCE FORMATTER
+
+
 local GLOBAL_ENV = getgenv and getgenv() or _G or shared
 
 -- * Single shared-env entry point: caches expensive per-session state (place name, decompile cache, ...)
@@ -3668,6 +3827,7 @@ end
 --- @field DecompileTimeout number -- How many seconds one decompile call can take. If it takes longer, the script stops waiting and writes a timeout message in `Source`. Set to -1 to disable the timeout. ___Default:___ 10
 --- @field BytecodeTimeout number -- How many seconds a `getscriptbytecode` call can take. If it takes longer, the script stops waiting and skips the bytecode for that script. Set to -1 to disable the timeout. ___Default:___ 3
 --- @field DecompileIgnore {Instance | string} | {[Instance | string]: boolean | {[string]: boolean}} -- Skip decompiling matched [Instance]s and their children. `Source` becomes a short ignored message. You can pass an [Instance], a class name, or `ClassName = {Name1, Name2}`. Set an [Instance] to `false` to skip only that instance, not its children. ___Default:___ {TextChatService}
+--- @field FormatSource boolean | ((source: string, instance: Instance) -> string) -- Indent saved source with tabs, or use a custom formatter. Keeps existing line breaks; skips interpolated strings and ambiguous conditional expressions. Errors or invalid results preserve the original source. Does not change SourceCache entries or the decompile cache. ___Default:___ false
 --- @field SourceCache {[Instance]: string} | false -- Source text to use for these scripts as-is instead of decompiling them. ___Default:___ false
 --- @field DecompileJobless boolean -- Only use scripts that are already in the decompile cache. Missing scripts get a short not-found message. This turns on `scriptcache`. ___Default:___ false
 --- @field scriptcache boolean -- If the executor supports `getscriptbytecode`, cache decompiled code. This avoids decompiling the same script twice. The cache stays after the script reloads. ___Default:___ true
@@ -3836,6 +3996,7 @@ local function synsaveinstance(...)
 		SaveBytecode = false,
 		BytecodeTimeout = 3,
 		SourceCache = false,
+		FormatSource = false,
 
 		__DEBUG_MODE = false,
 
@@ -5005,7 +5166,7 @@ local function synsaveinstance(...)
 			.. assetSourceBlock
 			.. value
 
-		return value
+		return formatScriptSource(value, OPTIONS.FormatSource, instance)
 	end
 
 	local function replaceClassName(instance, InstanceName, ClassName)

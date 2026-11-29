@@ -4,12 +4,46 @@
 
 ```lua
 local Params = {
- RepoURL = "https://raw.githubusercontent.com/rbxlx/UniversalSynSaveInstance/main/",
+ RepoURL = "https://raw.githubusercontent.com/imanonce299-ops/UniversalSynSaveInstance/main/",
  SSI = "saveinstance",
 }
 local synsaveinstance = loadstring(game:HttpGet(Params.RepoURL .. Params.SSI .. ".luau", true), Params.SSI)()
-local Options = {} -- Documentation here https://luau.github.io/UniversalSynSaveInstance/api/SynSaveInstance
+local Options = { FormatSource = true } -- Documentation here https://luau.github.io/UniversalSynSaveInstance/api/SynSaveInstance
 synsaveinstance(Options)
+```
+
+## Luau source formatting
+
+Set `FormatSource = true` to indent exported script source with tabs. Formatting
+is off by default and works for both binary and XML saves. The formatter runs
+after source selection, so cached decompiler results stay unchanged. Explicit
+`SourceCache` entries are saved as-is.
+
+The built-in formatter adjusts leading whitespace on existing lines. It keeps
+token spelling, line breaks (including CRLF), and whitespace inside strings and
+block comments. It does not expand minified code or wrap long lines. Scripts
+with backtick interpolation, ambiguous conditional expressions, or unbalanced
+blocks are preserved unchanged.
+
+You can supply a function for other formatting styles:
+
+```lua
+synsaveinstance({
+    FormatSource = function(source, instance)
+        return myLuauFormatter(source)
+    end,
+})
+```
+
+The function receives the exported source (including save metadata comments) and
+the script Instance. Return formatted source as a string. If formatting throws,
+returns a non-string, or returns an empty string for nonempty source, the save
+keeps the original source and emits a warning.
+
+To run the formatter checks from the repository root:
+
+```sh
+lua tests/source_formatter.lua
 ```
 
 
