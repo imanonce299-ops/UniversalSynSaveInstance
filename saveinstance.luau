@@ -32,12 +32,14 @@ local function arrayToDict(t, mixedMode, valueOverride, typeStrict)
 end
 
 -- BEGIN SOURCE FORMATTER
--- Only leading whitespace outside literals/comments is changed. This deliberately
--- keeps existing line breaks and token spelling rather than guessing statement boundaries.
-local function formatLuauSource(source)
-	local lines, tokens, protected = {}, {}, {}
+-- Preserve token spelling and literal contents while improving whitespace.
+local function formatLuauSource(source, reflowed)
+	local lines, tokens, protected, lexemes = {}, {}, {}, {}
 	local line, position, length = 1, 1, #source
-	local function consume(finish, literal)
+	local function consume(finish, literal, token)
+		if token then
+			table.insert(lexemes, { text = token, start = position, finish = finish })
+		end
 		local chunk = string.sub(source, position, finish)
 		for _ in string.gmatch(chunk, "\n") do
 			line = line + 1
@@ -72,9 +74,9 @@ local function formatLuauSource(source)
 				if not finish then
 					return source
 				end
-				consume(finish + #close - 1, true)
+				consume(finish + #close - 1, true, pair == "--" and "comment" or "literal")
 			else
-				consume((string.find(source, "\n", start, true) or (length + 1)) - 1, false)
+				consume((string.find(source, "\n", start, true) or (length + 1)) - 1, false, "comment")
 			end
 		elseif char == '"' or char == "'" then
 			local finish = position + 1
@@ -91,18 +93,61 @@ local function formatLuauSource(source)
 			if finish > length then
 				return source
 			end
-			consume(finish, true)
+			consume(finish, true, "literal")
 		elseif string.match(char, "%s") then
 			consume(position, false)
 		else
 			local token = char
-			if string.match(char, "[%a_]") then
+			if
+				string.match(char, "%d")
+				or char == "." and string.match(string.sub(source, position + 1, position + 1), "%d")
+			then
+				local finish = position + 1
+				while finish <= length do
+					local nextChar = string.sub(source, finish, finish)
+					local previous = string.sub(source, finish - 1, finish - 1)
+					if nextChar == "." and string.sub(source, finish, finish + 1) == ".." then
+						break
+					elseif
+						string.match(nextChar, "[%w_%.]")
+						or (nextChar == "+" or nextChar == "-") and string.match(previous, "[eEpP]")
+					then
+						finish = finish + 1
+					else
+						break
+					end
+				end
+				token = string.sub(source, position, finish - 1)
+			elseif string.match(char, "[%a_]") then
 				local _, finish = string.find(source, "[%a_][%w_]*", position)
 				token = string.sub(source, position, finish)
 			end
+			if #token == 1 and not string.match(char, "[%w_]") then
+				local triple = string.sub(source, position, position + 2)
+				if triple == "..." or triple == "..=" or triple == "//=" then
+					token = triple
+				elseif
+					pair == "=="
+					or pair == "~="
+					or pair == "<="
+					or pair == ">="
+					or pair == "+="
+					or pair == "-="
+					or pair == "*="
+					or pair == "/="
+					or pair == "%="
+					or pair == "^="
+					or pair == ".."
+					or pair == "//"
+					or pair == "::"
+					or pair == "->"
+				then
+					token = pair
+				end
+			end
 			tokens[line] = tokens[line] or {}
 			table.insert(tokens[line], token)
-			consume(position + #token - 1, false)
+			consume(position + #token - 1, false, token)
 		end
 	end
 
@@ -165,12 +210,142 @@ local function formatLuauSource(source)
 			local content = string.gsub(raw, "^[ \t]*", "")
 			raw = (content == "" or content == "\r") and content or string.rep("\t", indent) .. content
 		end
+		if reflowed and not protected[lineNumber] and #lineTokens > 0 then
+			local previous = lines[#lines]
+			local first = lineTokens[1]
+			local section = first == "if"
+				or first == "for"
+				or first == "while"
+				or first == "repeat"
+				or first == "return"
+			for _, token in ipairs(lineTokens) do
+				section = section or token == "function"
+			end
+			local previousContent = previous and string.match(previous, "^%s*(.-)%s*$")
+			local previousOpens = previousContent
+				and (
+					string.match(previousContent, "then$")
+					or string.match(previousContent, "do$")
+					or string.match(previousContent, "function.-%)$")
+					or previousContent == "else"
+					or previousContent == "repeat"
+					or string.match(previousContent, "[({]$")
+				)
+			if
+				section
+				and previousContent
+				and previousContent ~= ""
+				and not previousOpens
+				and not string.match(previousContent, "^%-%-")
+			then
+				table.insert(lines, string.sub(raw, -1) == "\r" and "\r" or "")
+			end
+		end
 		table.insert(lines, raw)
 		start = finish and finish + 1 or length + 1
 		lineNumber = lineNumber + 1
 	until not finish
 	if #stack ~= 0 then
 		return source
+	end
+	if not reflowed then
+		local operators = {
+			["and"] = true,
+			["or"] = true,
+			["<"] = true,
+			[">"] = true,
+			["="] = true,
+			["=="] = true,
+			["~="] = true,
+			["<="] = true,
+			[">="] = true,
+			["+"] = true,
+			["*"] = true,
+			["/"] = true,
+			["//"] = true,
+			["%"] = true,
+			["^"] = true,
+			[".."] = true,
+			["+="] = true,
+			["-="] = true,
+			["*="] = true,
+			["/="] = true,
+			["//="] = true,
+			["%="] = true,
+			["^="] = true,
+			["..="] = true,
+		}
+		local expressionStart = {
+			["return"] = true,
+			["then"] = true,
+			["do"] = true,
+			["else"] = true,
+			["and"] = true,
+			["or"] = true,
+			["not"] = true,
+			["in"] = true,
+			["("] = true,
+			["["] = true,
+			["{"] = true,
+			[","] = true,
+			[";"] = true,
+		}
+		for index, lexeme in ipairs(lexemes) do
+			if lexeme.text == "-" then
+				local previous = lexemes[index - 1]
+				lexeme.binaryMinus = previous
+					and not expressionStart[previous.text]
+					and not operators[previous.text]
+					and previous.text ~= "-"
+			end
+		end
+		local newline = string.find(source, "\r\n", 1, true) and "\r\n" or "\n"
+		local parts, cursor, parentheses = {}, 1, 0
+		for index = 1, #lexemes - 1 do
+			local left, right = lexemes[index], lexemes[index + 1]
+			if left.text == "(" then
+				parentheses = parentheses + 1
+			end
+			if left.text == ")" then
+				parentheses = parentheses - 1
+			end
+			local gap = string.sub(source, left.finish + 1, right.start - 1)
+			if string.match(gap, "^[ \t]*$") and left.text ~= "comment" then
+				local replacement
+				if
+					right.text ~= "comment"
+					and (
+						(left.text == ";" and parentheses == 0)
+						or left.text == "then"
+						or left.text == "do"
+						or left.text == "repeat"
+						or left.text == "else"
+						or right.text == "end"
+						or right.text == "else"
+						or right.text == "elseif"
+						or right.text == "until"
+					)
+				then
+					replacement = newline
+				elseif
+					operators[left.text]
+					or operators[right.text]
+					or left.binaryMinus
+					or right.binaryMinus
+					or left.text == ","
+				then
+					replacement = " "
+				end
+				if replacement and gap ~= replacement then
+					table.insert(parts, string.sub(source, cursor, left.finish))
+					table.insert(parts, replacement)
+					cursor = right.start
+				end
+			end
+		end
+		table.insert(parts, string.sub(source, cursor))
+		-- Validate the new layout too; errors are caught by formatScriptSource.
+		return formatLuauSource(table.concat(parts), true)
 	end
 	return table.concat(lines, "\n")
 end
@@ -179,7 +354,12 @@ local function formatScriptSource(source, formatter, instance)
 	if not formatter then
 		return source
 	end
-	local callback = formatter == true and formatLuauSource or formatter
+	local callback = formatter
+	if formatter == true then
+		callback = function(text)
+			return formatLuauSource(text)
+		end
+	end
 	local ok, formatted = pcall(callback, source, instance)
 	if ok and type(formatted) == "string" and (formatted ~= "" or source == "") then
 		return formatted
@@ -3827,7 +4007,7 @@ end
 --- @field DecompileTimeout number -- How many seconds one decompile call can take. If it takes longer, the script stops waiting and writes a timeout message in `Source`. Set to -1 to disable the timeout. ___Default:___ 10
 --- @field BytecodeTimeout number -- How many seconds a `getscriptbytecode` call can take. If it takes longer, the script stops waiting and skips the bytecode for that script. Set to -1 to disable the timeout. ___Default:___ 3
 --- @field DecompileIgnore {Instance | string} | {[Instance | string]: boolean | {[string]: boolean}} -- Skip decompiling matched [Instance]s and their children. `Source` becomes a short ignored message. You can pass an [Instance], a class name, or `ClassName = {Name1, Name2}`. Set an [Instance] to `false` to skip only that instance, not its children. ___Default:___ {TextChatService}
---- @field FormatSource boolean | ((source: string, instance: Instance) -> string) -- Indent saved source with tabs, or use a custom formatter. Keeps existing line breaks; skips interpolated strings and ambiguous conditional expressions. Errors or invalid results preserve the original source. Does not change SourceCache entries or the decompile cache. ___Default:___ false
+--- @field FormatSource boolean | ((source: string, instance: Instance) -> string) -- Format saved source with indentation, operator spacing, statement breaks, and section spacing, or use a custom formatter. Preserves tokens and literal contents; skips interpolated strings and ambiguous conditional expressions. Errors or invalid results preserve the original source. Does not change SourceCache entries or the decompile cache. ___Default:___ false
 --- @field SourceCache {[Instance]: string} | false -- Source text to use for these scripts as-is instead of decompiling them. ___Default:___ false
 --- @field DecompileJobless boolean -- Only use scripts that are already in the decompile cache. Missing scripts get a short not-found message. This turns on `scriptcache`. ___Default:___ false
 --- @field scriptcache boolean -- If the executor supports `getscriptbytecode`, cache decompiled code. This avoids decompiling the same script twice. The cache stays after the script reloads. ___Default:___ true

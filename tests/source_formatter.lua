@@ -48,14 +48,55 @@ fixture("local s = `hello {if x then `a` else `b`}`", "local s = `hello {if x th
 fixture("if x then\nprint(x)", "if x then\nprint(x)")
 fixture("local s = [=[unfinished", "local s = [=[unfinished")
 fixture("local s = 'unfinished", "local s = 'unfinished")
-fixture("if x then run() end", "if x then run() end")
+fixture("if x then run() end", "if x then\n\trun()\nend")
 fixture("", "")
 fixture(" \t\n", "\n")
+
+fixture("local x=1;local y=x+2;print(x,y)", "local x = 1;\nlocal y = x + 2;\nprint(x, y)")
+fixture("if x then run() else stop() end", "if x then\n\trun()\nelse\n\tstop()\nend")
+fixture("local x=1e+3;local y=0x1p-2;local z=.5", "local x = 1e+3;\nlocal y = 0x1p-2;\nlocal z = .5")
+fixture("local x=a-b;local y=-1;local z=a- -b", "local x = a - b;\nlocal y = -1;\nlocal z = a - -b")
+fixture("local x=1\nif x then\nrun()\nend", "local x = 1\n\nif x then\n\trun()\nend")
+fixture("local x=1\r\nif x then run() end", "local x = 1\r\n\r\nif x then\r\n\trun()\r\nend")
+fixture("call(a,b); -- keep this comment\nnext()", "call(a, b); -- keep this comment\nnext()")
+fixture("local s='a=b;c+d';local t=[=[x=y;end]=]", "local s = 'a=b;c+d';\nlocal t = [=[x=y;end]=]")
+fixture("local x=1 -- x=y;a+b\nreturn x", "local x = 1 -- x=y;a+b\n\nreturn x")
+fixture("for i=1,3 do work(i) end", "for i = 1, 3 do\n\twork(i)\nend")
+fixture("repeat work() until done", "repeat\n\twork()\nuntil done")
+fixture("local x=f(a;b)", "local x = f(a;b)") -- Never split a semicolon inside parentheses.
+
+-- Compare execution before/after reflow, including chained calls and closures.
+fixture("local x=(a)and(b)or(c)", "local x = (a) and (b) or (c)")
+fixture("local x:number=1e-3\nx+=2\nx//=3", "local x:number = 1e-3\nx += 2\nx //= 3")
+fixture("local x=a::number\nif x<2 then run() end", "local x = a::number\n\nif x < 2 then\n\trun()\nend")
+fixture(
+	"return function(u1)\nlocal u3=u1.PlayerData.completedEvents;\nreturn u3\nend",
+	"return function(u1)\n\tlocal u3 = u1.PlayerData.completedEvents;\n\n\treturn u3\nend"
+)
+for _, input in ipairs({
+	"local a=1e+3;local b=2;return a+b,b-a,-b",
+	"local x=1;local f=function() return x end;return f()",
+	"local t={a=1;b=2};return t.a,t.b",
+	"local t={};for i=1,3 do t[i]=i*2 end;return t[1],t[3]",
+	"local x=0;repeat x=x+1 until x==3;return x",
+	"local function f() return function(x) return x end end;return f()(42)",
+	"local s='x=y;end';local t=[=[a=b]=];return s,t",
+}) do
+	local expected = table.pack(assert(load(input))())
+	local formatted = format(input)
+	local actual = table.pack(assert(load(formatted))())
+	equal(actual.n, expected.n)
+	for index = 1, expected.n do
+		equal(actual[index], expected[index])
+	end
+	equal(format(formatted), formatted)
+end
 
 local original = "if x then\nrun()\nend"
 equal(apply(original, false), original)
 equal(apply(original, true), "if x then\n\trun()\nend")
 local instance = {}
+equal(apply("local x=1;print(x)", true, instance), "local x = 1;\nprint(x)")
 equal(
 	apply(original, function(source, object)
 		equal(source, original)

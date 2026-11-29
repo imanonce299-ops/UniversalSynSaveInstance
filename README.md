@@ -19,11 +19,29 @@ is off by default and works for both binary and XML saves. The formatter runs
 after source selection, so cached decompiler results stay unchanged. Explicit
 `SourceCache` entries are saved as-is.
 
-The built-in formatter adjusts leading whitespace on existing lines. It keeps
-token spelling, line breaks (including CRLF), and whitespace inside strings and
-block comments. It does not expand minified code or wrap long lines. Scripts
-with backtick interpolation, ambiguous conditional expressions, or unbalanced
-blocks are preserved unchanged.
+The built-in formatter adds:
+
+- Tab indentation for nested blocks and tables.
+- Spaces around assignments and operators, and after commas.
+- Line breaks between semicolon-separated statements and around inline blocks.
+- Blank lines before functions, control flow, and return sections.
+
+For example, `local x=1;print(x)` becomes:
+
+```lua
+local x = 1;
+print(x)
+```
+
+Token spelling, literal contents, block comments, and CRLF line endings are
+preserved. Semicolons stay in place to preserve statement boundaries. This is
+not a full parser: it does not wrap long expressions or expand every form of
+minified code. Scripts with backtick interpolation, ambiguous conditional
+expressions, or unbalanced blocks are preserved unchanged.
+
+Generated names such as `u1`, `u3`, and `v6` come from the decompiler. The formatter
+preserves them: original names cannot reliably be recovered from formatted text,
+and guessing replacements can change references or shadow other variables.
 
 You can supply a function for other formatting styles:
 
