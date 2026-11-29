@@ -8,7 +8,7 @@ local Params = {
  SSI = "saveinstance",
 }
 local synsaveinstance = loadstring(game:HttpGet(Params.RepoURL .. Params.SSI .. ".luau", true), Params.SSI)()
-local Options = { FormatSource = true } -- Documentation here https://luau.github.io/UniversalSynSaveInstance/api/SynSaveInstance
+local Options = { FormatSource = true, GuessVariableNames = true } -- Documentation here https://luau.github.io/UniversalSynSaveInstance/api/SynSaveInstance
 synsaveinstance(Options)
 ```
 
@@ -39,9 +39,37 @@ not a full parser: it does not wrap long expressions or expand every form of
 minified code. Scripts with backtick interpolation, ambiguous conditional
 expressions, or unbalanced blocks are preserved unchanged.
 
-Generated names such as `u1`, `u3`, and `v6` come from the decompiler. The formatter
-preserves them: original names cannot reliably be recovered from formatted text,
-and guessing replacements can change references or shadow other variables.
+### Guessed variable names
+
+Enable `GuessVariableNames = true` to replace generated `uN`/`vN` local variables
+and parameters with descriptive guesses. This option is off by default and works
+with or without `FormatSource`:
+
+```lua
+synsaveinstance({ FormatSource = true, GuessVariableNames = true })
+```
+
+Examples of inference:
+
+- `local u3 = context.PlayerData.completedEvents` → `completedEvents`
+- `u4 = context.NPCChat` → `npcChat`
+- `local v6 = context.Utilities.createSound("Ambient", {})` → `ambientSound`
+- A parameter used to access multiple context members such as `Utilities` and
+  `PlayerData` → `gameContext`
+
+The renamer resolves lexical bindings, including closures, local shadowing,
+loop variables, and repeat/until scopes. It updates declarations and references
+while preserving property names, table field names, strings, and comments.
+Names already used by a local or global get a numeric suffix to avoid collisions.
+Conflicting clues or a lack of clues leave a variable unchanged.
+
+These are inferred labels, not recovered original names. A limited parser supports
+common decompiled Lua/Luau statements, generalized iteration, and compound
+assignments. Unsupported syntax (including type annotations, type assertions,
+generic functions, conditional expressions, and backtick interpolation) leaves
+**all names in that script** unchanged. Explicit `SourceCache` entries are saved
+as-is, and the shared decompiler cache is never renamed. Custom formatters receive
+the inferred source when both options are enabled.
 
 You can supply a function for other formatting styles:
 

@@ -32,8 +32,480 @@ local function arrayToDict(t, mixedMode, valueOverride, typeStrict)
 end
 
 -- BEGIN SOURCE FORMATTER
+-- A deliberately limited parser: unsupported grammar leaves all names unchanged.
+-- Bindings are resolved before replacements, including captures and shadowing.
+local function guessLuauVariableNames(source, lexemes)
+	local tokens, occupied, bindings = {}, { self = true, _ENV = true }, {}
+	local keywords = {}
+	for word in
+		string.gmatch(
+			"and break do else elseif end false for function if in local nil not or repeat return then true until while continue type export",
+			"%S+"
+		)
+	do
+		keywords[word], occupied[word] = true, true
+	end
+	for _, token in ipairs(lexemes) do
+		local raw = string.sub(source, token.start, token.finish)
+		if string.sub(raw, 1, 2) ~= "--" then
+			token.raw = raw
+			token.identifier = string.match(raw, "^[%a_][%w_]*$") ~= nil and not keywords[raw]
+
+			table.insert(tokens, token)
+		end
+	end
+	local function camel(name)
+		if not name or not string.match(name, "^[%a_][%w_]*$") then
+			return nil
+		end
+		local prefix = string.match(name, "^%u+")
+		if prefix then
+			if #prefix > 1 and string.match(string.sub(name, #prefix + 1, #prefix + 1), "%l") then
+				return string.lower(string.sub(prefix, 1, -2)) .. string.sub(name, #prefix)
+			end
+			return string.lower(prefix) .. string.sub(name, #prefix + 1)
+		end
+		return name
+	end
+	local function evidence(binding, hint)
+		if binding and hint then
+			hint = camel(hint)
+			if hint and not keywords[hint] then
+				binding.hints[hint] = true
+			end
+		end
+	end
+	local cursor, scope = 1, { names = {} }
+	local function peek(offset)
+		return tokens[cursor + (offset or 0)]
+	end
+	local function text(offset)
+		local token = peek(offset)
+		return token and token.raw
+	end
+	local function take(expected)
+		local token = assert(peek(), "Unexpected end of source")
+		assert(not expected or token.raw == expected, "Unsupported syntax")
+		cursor = cursor + 1
+		return token
+	end
+	local function accept(word)
+		if text() == word then
+			take()
+			return true
+		end
+		return false
+	end
+	local function identifier()
+		local token = take()
+		assert(token.identifier, "Expected identifier")
+		return token
+	end
+	local function enter()
+		scope = { parent = scope, names = {} }
+	end
+	local function leave()
+		scope = assert(scope.parent)
+	end
+	local function declare(token)
+		occupied[token.raw] = true
+		local binding = { name = token.raw, refs = { token }, hints = {}, members = {} }
+		scope.names[token.raw] = binding
+		table.insert(bindings, binding)
+		return binding
+	end
+	local function reference(token)
+		occupied[token.raw] = true
+		local current = scope
+		while current do
+			local binding = current.names[token.raw]
+			if binding then
+				table.insert(binding.refs, token)
+				return binding
+			end
+			current = current.parent
+		end
+	end
+	local expression, expressionList, block, functionBody, tableBody
+	local precedence = {
+		["or"] = 1,
+		["and"] = 2,
+		["<"] = 3,
+		[">"] = 3,
+		["<="] = 3,
+		[">="] = 3,
+		["~="] = 3,
+		["=="] = 3,
+		[".."] = 4,
+		["+"] = 5,
+		["-"] = 5,
+		["*"] = 6,
+		["/"] = 6,
+		["//"] = 6,
+		["%"] = 6,
+		["^"] = 8,
+	}
+	local function stringValue(token)
+		return token and string.match(token.raw, '^"([%w_]+)"$') or token and string.match(token.raw, "^'([%w_]+)'$")
+	end
+	local function callHint(callee, arguments)
+		local method = callee.hint
+		local value = arguments[1] and arguments[1].stringValue
+		if
+			method == "GetService"
+			or method == "FindFirstChild"
+			or method == "WaitForChild"
+			or method == "FindFirstChildOfClass"
+			or method == "new"
+		then
+			return value
+		end
+		if method then
+			local object = string.match(method, "^[Cc]reate(.+)$") or string.match(method, "^[Gg]et(.+)$")
+			if object then
+				if string.lower(object) == "sound" and value then
+					return camel(value) .. "Sound"
+				end
+				return object
+			end
+		end
+	end
+	local function arguments()
+		if accept("(") then
+			local values = text() ~= ")" and expressionList() or {}
+			take(")")
+			return values
+		elseif text() == "{" then
+			tableBody()
+			return { {} }
+		else
+			local token = take()
+			assert(
+				string.sub(token.raw, 1, 1) == '"'
+					or string.sub(token.raw, 1, 1) == "'"
+					or string.sub(token.raw, 1, 1) == "[",
+				"Expected call arguments"
+			)
+			return { { stringValue = stringValue(token) } }
+		end
+	end
+	local function primary()
+		local value, token = {}, peek()
+		assert(token, "Missing expression")
+		if accept("(") then
+			value = expression()
+			take(")")
+			-- A parenthesized name is not an assignable local.
+			value = { hint = value.hint, stringValue = value.stringValue }
+		elseif accept("function") then
+			functionBody(false)
+		elseif text() == "{" then
+			tableBody()
+		elseif token.identifier then
+			take()
+			value = { binding = reference(token), hint = token.raw }
+		elseif
+			text() == "nil"
+			or text() == "true"
+			or text() == "false"
+			or text() == "..."
+			or string.match(token.raw, "^%d")
+			or string.match(token.raw, "^%.%d")
+			or string.sub(token.raw, 1, 1) == '"'
+			or string.sub(token.raw, 1, 1) == "'"
+			or #token.raw > 1 and string.sub(token.raw, 1, 1) == "["
+		then
+			take()
+			value.stringValue = stringValue(token)
+		else
+			error("Unsupported expression")
+		end
+		while true do
+			if accept(".") then
+				local member = identifier().raw
+				if value.binding then
+					value.binding.members[member] = true
+				end
+				value = { hint = member }
+			elseif accept("[") then
+				local key = expression()
+				take("]")
+				value = { hint = key.stringValue }
+			elseif accept(":") then
+				local method = identifier().raw
+				local args = arguments()
+				value = { hint = callHint({ hint = method }, args), called = true }
+			elseif
+				text() == "("
+				or text() == "{"
+				or peek()
+					and (string.sub(text(), 1, 1) == '"' or string.sub(text(), 1, 1) == "'" or #text() > 1 and string.sub(
+						text(),
+						1,
+						1
+					) == "[")
+			then
+				local args = arguments()
+				value = { hint = callHint(value, args), called = true }
+			else
+				break
+			end
+		end
+		return value
+	end
+	expression = function(minimum)
+		minimum = minimum or 1
+		local value
+		if text() == "not" or text() == "-" or text() == "#" then
+			take()
+			expression(7)
+			value = {}
+		else
+			value = primary()
+		end
+		while precedence[text()] and precedence[text()] >= minimum do
+			local operator = take().raw
+			local rank = precedence[operator]
+			expression((operator == "^" or operator == "..") and rank or rank + 1)
+			value = {}
+		end
+		return value
+	end
+	expressionList = function()
+		local values = { expression() }
+		while accept(",") do
+			table.insert(values, expression())
+		end
+		return values
+	end
+	tableBody = function()
+		take("{")
+		while text() ~= "}" do
+			if accept("[") then
+				expression()
+				take("]")
+				take("=")
+				expression()
+			elseif peek() and peek().identifier and text(1) == "=" then
+				take()
+				take("=")
+				expression() -- Named field, not a variable reference.
+			else
+				expression()
+			end
+			if not accept(",") and not accept(";") then
+				break
+			end
+		end
+		take("}")
+	end
+	functionBody = function(method)
+		take("(")
+		enter()
+		if method then
+			scope.names.self = { refs = {}, hints = {}, members = {} }
+		end
+		if text() ~= ")" then
+			repeat
+				if accept("...") then
+					break
+				end
+				declare(identifier())
+			until not accept(",")
+		end
+		take(")")
+		block()
+		take("end")
+		leave()
+	end
+	local terminators = { ["end"] = true, ["else"] = true, ["elseif"] = true, ["until"] = true }
+	local function statement()
+		if accept(";") then
+			return
+		end
+		if accept("local") then
+			if accept("function") then
+				declare(identifier())
+				functionBody(false)
+			else
+				local names = { identifier() }
+				while accept(",") do
+					table.insert(names, identifier())
+				end
+				local values = accept("=") and expressionList() or {}
+				for index, name in ipairs(names) do
+					evidence(declare(name), values[index] and values[index].hint)
+				end
+			end
+		elseif accept("function") then
+			reference(identifier())
+			while accept(".") do
+				identifier()
+			end
+			local method = accept(":")
+			if method then
+				identifier()
+			end
+			functionBody(method)
+		elseif accept("if") then
+			expression()
+			take("then")
+			enter()
+			block()
+			leave()
+			while accept("elseif") do
+				expression()
+				take("then")
+				enter()
+				block()
+				leave()
+			end
+			if accept("else") then
+				enter()
+				block()
+				leave()
+			end
+			take("end")
+		elseif accept("while") then
+			expression()
+			take("do")
+			enter()
+			block()
+			take("end")
+			leave()
+		elseif accept("do") then
+			enter()
+			block()
+			take("end")
+			leave()
+		elseif accept("repeat") then
+			enter()
+			block()
+			take("until")
+			expression()
+			leave()
+		elseif accept("for") then
+			local names = { identifier() }
+			while accept(",") do
+				table.insert(names, identifier())
+			end
+			if accept("=") then
+				expression()
+				take(",")
+				expression()
+				if accept(",") then
+					expression()
+				end
+			else
+				take("in")
+				expressionList()
+			end
+			take("do")
+			enter()
+			for _, name in ipairs(names) do
+				declare(name)
+			end
+			block()
+			take("end")
+			leave()
+		elseif accept("return") then
+			if peek() and not terminators[text()] and text() ~= ";" then
+				expressionList()
+			end
+		elseif accept("break") or accept("continue") then
+			return
+		else
+			local targets = { primary() }
+			while accept(",") do
+				table.insert(targets, primary())
+			end
+			if accept("=") then
+				local values = expressionList()
+				for index, target in ipairs(targets) do
+					evidence(target.binding, values[index] and values[index].hint)
+				end
+			elseif
+				text() == "+="
+				or text() == "-="
+				or text() == "*="
+				or text() == "/="
+				or text() == "//="
+				or text() == "%="
+				or text() == "^="
+				or text() == "..="
+			then
+				take()
+				expression()
+			else
+				assert(#targets == 1 and targets[1].called, "Unsupported statement")
+			end
+		end
+	end
+	block = function()
+		while peek() and not terminators[text()] do
+			local before = cursor
+			statement()
+			assert(cursor > before, "Parser made no progress")
+		end
+	end
+	local ok = pcall(function()
+		block()
+		assert(not peek(), "Unclosed block")
+	end)
+	if not ok then
+		return source
+	end
+	local edits = {}
+	for _, binding in ipairs(bindings) do
+		if string.match(binding.name, "^[uv]%d+$") then
+			local contextMembers = 0
+			for _, member in ipairs({
+				"Utilities",
+				"PlayerData",
+				"DataManager",
+				"EventManager",
+				"MasterControl",
+				"NPCChat",
+			}) do
+				if binding.members[member] then
+					contextMembers = contextMembers + 1
+				end
+			end
+			if contextMembers >= 2 and next(binding.hints) == nil then
+				evidence(binding, "gameContext")
+			end
+			local hint, count = nil, 0
+			for name in pairs(binding.hints) do
+				hint, count = name, count + 1
+			end
+			if count == 1 and not string.match(hint, "^[uv]%d+$") then
+				local name, suffix = hint, 2
+				while occupied[name] do
+					name = hint .. suffix
+					suffix = suffix + 1
+				end
+				occupied[name] = true
+				for _, token in ipairs(binding.refs) do
+					table.insert(edits, { token = token, name = name })
+				end
+			end
+		end
+	end
+	table.sort(edits, function(a, b)
+		return a.token.start < b.token.start
+	end)
+	local parts, start = {}, 1
+	for _, edit in ipairs(edits) do
+		table.insert(parts, string.sub(source, start, edit.token.start - 1))
+		table.insert(parts, edit.name)
+		start = edit.token.finish + 1
+	end
+	table.insert(parts, string.sub(source, start))
+	return table.concat(parts)
+end
+
 -- Preserve token spelling and literal contents while improving whitespace.
-local function formatLuauSource(source, reflowed)
+local function formatLuauSource(source, reflowed, guessNames)
 	local lines, tokens, protected, lexemes = {}, {}, {}, {}
 	local line, position, length = 1, 1, #source
 	local function consume(finish, literal, token)
@@ -102,19 +574,36 @@ local function formatLuauSource(source, reflowed)
 				string.match(char, "%d")
 				or char == "." and string.match(string.sub(source, position + 1, position + 1), "%d")
 			then
-				local finish = position + 1
-				while finish <= length do
-					local nextChar = string.sub(source, finish, finish)
-					local previous = string.sub(source, finish - 1, finish - 1)
-					if nextChar == "." and string.sub(source, finish, finish + 1) == ".." then
-						break
-					elseif
-						string.match(nextChar, "[%w_%.]")
-						or (nextChar == "+" or nextChar == "-") and string.match(previous, "[eEpP]")
-					then
+				local prefix = string.lower(string.sub(source, position, position + 1))
+				local hexadecimal = prefix == "0x"
+				local binary = prefix == "0b"
+				local digits = hexadecimal and "[%da-fA-F_]" or binary and "[01_]" or "[%d_]"
+				local finish = position + ((hexadecimal or binary) and 2 or 0)
+				while string.match(string.sub(source, finish, finish), digits) do
+					finish = finish + 1
+				end
+				if
+					not binary
+					and string.sub(source, finish, finish) == "."
+					and string.sub(source, finish, finish + 1) ~= ".."
+				then
+					finish = finish + 1
+					while string.match(string.sub(source, finish, finish), digits) do
 						finish = finish + 1
-					else
-						break
+					end
+				end
+				local exponent = string.sub(source, finish, finish)
+				if not binary and string.match(exponent, hexadecimal and "[pP]" or "[eE]") then
+					local exponentEnd = finish + 1
+					local sign = string.sub(source, exponentEnd, exponentEnd)
+					if sign == "+" or sign == "-" then
+						exponentEnd = exponentEnd + 1
+					end
+					if string.match(string.sub(source, exponentEnd, exponentEnd), "%d") then
+						finish = exponentEnd + 1
+						while string.match(string.sub(source, finish, finish), "[%d_]") do
+							finish = finish + 1
+						end
 					end
 				end
 				token = string.sub(source, position, finish - 1)
@@ -149,6 +638,10 @@ local function formatLuauSource(source, reflowed)
 			table.insert(tokens[line], token)
 			consume(position + #token - 1, false, token)
 		end
+	end
+
+	if guessNames then
+		return guessLuauVariableNames(source, lexemes)
 	end
 
 	local stack = {}
@@ -350,7 +843,13 @@ local function formatLuauSource(source, reflowed)
 	return table.concat(lines, "\n")
 end
 
-local function formatScriptSource(source, formatter, instance)
+local function formatScriptSource(source, formatter, instance, guessNames)
+	if guessNames then
+		local ok, renamed = pcall(formatLuauSource, source, false, true)
+		if ok then
+			source = renamed
+		end
+	end
 	if not formatter then
 		return source
 	end
@@ -4007,6 +4506,7 @@ end
 --- @field DecompileTimeout number -- How many seconds one decompile call can take. If it takes longer, the script stops waiting and writes a timeout message in `Source`. Set to -1 to disable the timeout. ___Default:___ 10
 --- @field BytecodeTimeout number -- How many seconds a `getscriptbytecode` call can take. If it takes longer, the script stops waiting and skips the bytecode for that script. Set to -1 to disable the timeout. ___Default:___ 3
 --- @field DecompileIgnore {Instance | string} | {[Instance | string]: boolean | {[string]: boolean}} -- Skip decompiling matched [Instance]s and their children. `Source` becomes a short ignored message. You can pass an [Instance], a class name, or `ClassName = {Name1, Name2}`. Set an [Instance] to `false` to skip only that instance, not its children. ___Default:___ {TextChatService}
+--- @field GuessVariableNames boolean -- Guess descriptive names for generated uN/vN locals and parameters from assignments, API calls, and context usage. Uses lexical scopes and avoids collisions. Skips unsupported syntax; leaves ambiguous names unchanged. Does not modify SourceCache entries or decompile cache. ___Default:___ false
 --- @field FormatSource boolean | ((source: string, instance: Instance) -> string) -- Format saved source with indentation, operator spacing, statement breaks, and section spacing, or use a custom formatter. Preserves tokens and literal contents; skips interpolated strings and ambiguous conditional expressions. Errors or invalid results preserve the original source. Does not change SourceCache entries or the decompile cache. ___Default:___ false
 --- @field SourceCache {[Instance]: string} | false -- Source text to use for these scripts as-is instead of decompiling them. ___Default:___ false
 --- @field DecompileJobless boolean -- Only use scripts that are already in the decompile cache. Missing scripts get a short not-found message. This turns on `scriptcache`. ___Default:___ false
@@ -4177,6 +4677,7 @@ local function synsaveinstance(...)
 		BytecodeTimeout = 3,
 		SourceCache = false,
 		FormatSource = false,
+		GuessVariableNames = false,
 
 		__DEBUG_MODE = false,
 
@@ -5346,7 +5847,7 @@ local function synsaveinstance(...)
 			.. assetSourceBlock
 			.. value
 
-		return formatScriptSource(value, OPTIONS.FormatSource, instance)
+		return formatScriptSource(value, OPTIONS.FormatSource, instance, OPTIONS.GuessVariableNames)
 	end
 
 	local function replaceClassName(instance, InstanceName, ClassName)

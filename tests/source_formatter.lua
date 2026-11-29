@@ -160,4 +160,145 @@ sourceEnv.SaveBytecode = function()
 end
 assert(selectSource(instance):find("--[=[\n  bytecode end then\n]=]\n", 1, true))
 
-print(("Passed %d source formatter checks"):format(checks))
+local function guess(input)
+	return apply(input, false, nil, true)
+end
+local function renameFixture(input, expected)
+	equal(guess(input), expected)
+	equal(guess(expected), expected)
+end
+renameFixture(
+	"local u3 = context.PlayerData.completedEvents; return u3",
+	"local completedEvents = context.PlayerData.completedEvents; return completedEvents"
+)
+renameFixture("local u4; u4 = context.NPCChat; return u4", "local npcChat; npcChat = context.NPCChat; return npcChat")
+renameFixture(
+	'local v6 = context.Utilities.createSound("Ambient", {}); return v6',
+	'local ambientSound = context.Utilities.createSound("Ambient", {}); return ambientSound'
+)
+renameFixture(
+	'local u1 = game:GetService("RunService"); return u1',
+	'local runService = game:GetService("RunService"); return runService'
+)
+renameFixture(
+	"return function(u1) local a = u1.Utilities; local b = u1.PlayerData; return u1 end",
+	"return function(gameContext) local a = gameContext.Utilities; local b = gameContext.PlayerData; return gameContext end"
+)
+renameFixture(
+	"local u1 = obj.Health; return {u1 = u1, text = 'u1'} -- u1\n",
+	"local health = obj.Health; return {u1 = health, text = 'u1'} -- u1\n"
+)
+renameFixture(
+	"local u1 = obj.Health; local function f(u1) return u1 end; return u1, f(2)",
+	"local health = obj.Health; local function f(u1) return u1 end; return health, f(2)"
+)
+renameFixture(
+	"local u1 = obj.Health; do local u1 = obj.Speed; print(u1) end; return u1",
+	"local health = obj.Health; do local speed = obj.Speed; print(speed) end; return health"
+)
+renameFixture(
+	"local u1 = obj.Health; local function f() return u1 end; return f()",
+	"local health = obj.Health; local function f() return health end; return f()"
+)
+renameFixture(
+	"local u1 = obj.Health; local u1 = u1 + 1; return u1",
+	"local health = obj.Health; local u1 = health + 1; return u1"
+)
+renameFixture(
+	"local health = 1; local u1 = obj.Health; return health, u1",
+	"local health = 1; local health2 = obj.Health; return health, health2"
+)
+renameFixture("local u1 = obj.Health; return health, u1", "local health2 = obj.Health; return health, health2")
+renameFixture("local u1 = obj.Health; u1 = obj.Speed; return u1", "local u1 = obj.Health; u1 = obj.Speed; return u1")
+renameFixture(
+	"local u1 = obj.Health; local u2 = obj.Health; return u1, u2",
+	"local health = obj.Health; local health2 = obj.Health; return health, health2"
+)
+renameFixture("local u1: number = obj.Health; return u1", "local u1: number = obj.Health; return u1")
+renameFixture("local u1 = obj.Health; return `value {u1}`", "local u1 = obj.Health; return `value {u1}`")
+renameFixture(
+	"local u1 = if ready then obj.Health else obj.Speed; return u1",
+	"local u1 = if ready then obj.Health else obj.Speed; return u1"
+)
+renameFixture("local u1 = obj.Health; broken(", "local u1 = obj.Health; broken(")
+renameFixture(
+	"local u1 = obj.Health; return { [u1] = obj.u1, u1 = 'u1' }",
+	"local health = obj.Health; return { [health] = obj.u1, u1 = 'u1' }"
+)
+renameFixture(
+	"local u5; return { _init = function(u1) u5 = u1.EventManager.makeTouchEvent end, run = function() return u5 end }",
+	"local makeTouchEvent; return { _init = function(u1) makeTouchEvent = u1.EventManager.makeTouchEvent end, run = function() return makeTouchEvent end }"
+)
+renameFixture(
+	"local u1 = obj.Health; local u2 = obj.Health; return health2, u1, u2",
+	"local health = obj.Health; local health3 = obj.Health; return health2, health, health3"
+)
+renameFixture(
+	"local u1 = Instance.new('Part'); u1.Parent = workspace; return u1",
+	"local part = Instance.new('Part'); part.Parent = workspace; return part"
+)
+renameFixture("local u1 = obj.Health\nu1 += 1\nreturn u1", "local health = obj.Health\nhealth += 1\nreturn health")
+renameFixture(
+	"local u1 = obj.Health; for u1, v1 in values do print(u1, v1) end; return u1",
+	"local health = obj.Health; for u1, v1 in values do print(u1, v1) end; return health"
+)
+
+renameFixture(
+	"local u1 = obj.Health; return 0xE+u1, 0xbe-u1",
+	"local health = obj.Health; return 0xE+health, 0xbe-health"
+)
+for _, input in ipairs({
+	"local obj={Health=4}; local u1=obj.Health; return 0xE+u1,0xbe-u1,1e+3+u1,0x1p+2+u1",
+	"local obj={Health=4}; local u1=obj.Health; local function f() return u1 end; return f()",
+	"local obj={Health=4,Speed=9}; local u1=obj.Health; do local u1=obj.Speed; assert(u1==9) end; return u1",
+	"local obj={Health=4}; local u1=obj.Health; local u1=u1+1; return u1",
+	"local obj={Health=4}; local health=7; local u1=obj.Health; return health,u1",
+	"local obj={Health=4}; local u1=obj.Health; local function f(u1) return u1 end; return u1,f(9)",
+	"local obj={Health=4}; local u1=obj.Health; for u1=1,3 do assert(u1<4) end; return u1",
+	"local obj={Health=4}; repeat local u1=obj.Health until u1==4; return true",
+	"local obj={Health=4}; local u1=obj.Health; local t={}; function t:f(u1) return self,u1 end; return select(2,t:f(u1))",
+	"local obj={Health=4}; local u1=obj.Health; local function u2(n) if n==0 then return u1 end; return u2(n-1) end; return u2(3)",
+	"local obj={Health=4}; local u1=obj.Health; return function() return u1 end",
+	"local obj={Health=4,Speed=9}; local u1=obj.Health; if true then local u1=obj.Speed; assert(u1==9) elseif false then local u1=obj.Speed end; return u1",
+	"local obj={Health=4}; local health=10; local u1=obj.Health; local function f(health) return u1+health end; return f(2),health",
+	"local obj={Health=4}; local u1=obj.Health; local function f() local u1=u1+1; return function() return u1 end end; return f()(),u1",
+	"local obj={Health=4}; local u1=obj.Health; return ({u1=u1}).u1",
+}) do
+	local expected = table.pack(assert(load(input))())
+	local renamed = guess(input)
+	local actual = table.pack(assert(load(renamed))())
+	equal(actual.n, expected.n)
+	for index = 1, expected.n do
+		if type(expected[index]) == "function" then
+			equal(actual[index](), expected[index]())
+		else
+			equal(actual[index], expected[index])
+		end
+	end
+	equal(guess(renamed), renamed)
+end
+
+equal(apply("local u1=obj.Health;return u1", true, nil, true), "local health = obj.Health;\n\nreturn health")
+equal(
+	apply("local u1=obj.Health;return u1", function(text)
+		return "-- custom\n" .. text
+	end, nil, true),
+	"-- custom\nlocal health=obj.Health;return health"
+)
+sourceEnv.SaveBytecode = false
+sourceEnv.OPTIONS.FormatSource = false
+sourceEnv.OPTIONS.GuessVariableNames = true
+sourceEnv.ldecompile = function()
+	return "local u3=context.PlayerData.completedEvents; return u3"
+end
+assert(
+	selectSource(instance):find(
+		"local completedEvents=context.PlayerData.completedEvents; return completedEvents",
+		1,
+		true
+	)
+)
+sourceEnv.SourceCache = { [instance] = "local u3=context.PlayerData.completedEvents; return u3" }
+equal(selectSource(instance), sourceEnv.SourceCache[instance])
+
+print(("Passed %d source formatter and name guessing checks"):format(checks))
