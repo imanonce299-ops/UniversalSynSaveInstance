@@ -714,13 +714,95 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 			return string.sub(source, start + 1, finish - 1)
 		end
 	end
+	-- Only the cleanup pass scans templates; layout/name inference remains conservative.
+	-- Keep template contents opaque, including nested templates in expressions.
+	local skipTemplate
+	local function skipQuoted(start)
+		local quote, cursor = string.sub(source, start, start), start + 1
+		while cursor <= length do
+			local char = string.sub(source, cursor, cursor)
+			if char == "\\" then
+				cursor = cursor + 2
+			elseif char == quote then
+				return cursor
+			else
+				cursor = cursor + 1
+			end
+		end
+	end
+	local function skipExpression(start)
+		local cursor, depth = start, 1
+		while cursor <= length do
+			local char, pair = string.sub(source, cursor, cursor), string.sub(source, cursor, cursor + 1)
+			if char == '"' or char == "'" or char == "`" then
+				local finish
+				if char == "`" then
+					finish = skipTemplate(cursor)
+				else
+					finish = skipQuoted(cursor)
+				end
+				if not finish then
+					return
+				end
+				cursor = finish + 1
+			elseif pair == "--" or char == "[" and longBracket(cursor) ~= nil then
+				local begin = pair == "--" and cursor + 2 or cursor
+				local equals = longBracket(begin)
+				if equals then
+					local close = "]" .. equals .. "]"
+					local finish = string.find(source, close, begin + #equals + 2, true)
+					if not finish then
+						return
+					end
+					cursor = finish + #close
+				else
+					cursor = string.find(source, "\n", begin, true) or length + 1
+				end
+			elseif char == "{" then
+				depth = depth + 1
+				cursor = cursor + 1
+			elseif char == "}" then
+				depth = depth - 1
+				if depth == 0 then
+					return cursor
+				end
+				cursor = cursor + 1
+			else
+				cursor = cursor + 1
+			end
+		end
+	end
+	skipTemplate = function(start)
+		local cursor = start + 1
+		while cursor <= length do
+			local char = string.sub(source, cursor, cursor)
+			if char == "\\" then
+				cursor = cursor + 2
+			elseif char == "`" then
+				return cursor
+			elseif char == "{" then
+				local finish = skipExpression(cursor + 1)
+				if not finish then
+					return
+				end
+				cursor = finish + 1
+			else
+				cursor = cursor + 1
+			end
+		end
+	end
 	while position <= length do
 		local char = string.sub(source, position, position)
 		local pair = string.sub(source, position, position + 1)
 		if char == "`" then
-			-- Interpolation can contain nested strings and arbitrary expressions.
-			-- Leave these scripts untouched instead of misreading their boundaries.
-			return source
+			if not cleanComments then
+				return source
+			end
+			local finish = skipTemplate(position)
+			if not finish then
+				return source
+			end
+			consume(finish, true, "literal")
 		elseif pair == "--" or char == "[" and longBracket(position) ~= nil then
 			local start = pair == "--" and position + 2 or position
 			local equals = longBracket(start)
@@ -842,9 +924,7 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 				local raw = string.sub(source, token.start, token.finish)
 				local directive = string.sub(raw, 1, 3) == "--!"
 				local inference = annotate and string.find(raw, "-- USSI inference:", 1, true) == 1
-				local metadataComment = string.match(raw, "^%-%-%s*Line:%s*%d+")
-					or string.match(raw, "^%-%-%s*upvalues:")
-				if (token.start < firstCode and not directive and not inference) or metadataComment then
+				if not directive and not inference then
 					parts[#parts + 1] = string.sub(source, start, token.start - 1)
 					-- A separating space prevents neighbouring tokens joining after a block comment.
 					parts[#parts + 1] = " " .. string.gsub(raw, "[^\r\n]", "")

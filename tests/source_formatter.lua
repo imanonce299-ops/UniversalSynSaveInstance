@@ -190,7 +190,7 @@ renameFixture(
 )
 renameFixture(
 	"local u1 = obj.Health; return {u1 = u1, text = 'u1'} -- u1\n",
-	"local health = obj.Health; return {u1 = health, text = 'u1'} -- u1\n"
+	"local health = obj.Health; return {u1 = health, text = 'u1'}  \n"
 )
 renameFixture(
 	"local u1 = obj.Health; local function f(u1) return u1 end; return u1, f(2)",
@@ -392,11 +392,31 @@ local literal = apply('-- header\n--!strict\nlocal text="-- Line: 42"; local blo
 equal(literal:find('--!strict', 1, true) == 1, true)
 equal(literal:find('"-- Line: 42"', 1, true) ~= nil, true)
 equal(literal:find('[=[-- upvalues: u1]=]', 1, true) ~= nil, true)
-equal(literal:find('-- useful body comment', 1, true) ~= nil, true)
+equal(literal:find('-- useful body comment', 1, true), nil)
 equal(apply("-- Decompilation failed", true, nil, true), "-- Decompilation failed")
 renameFixture("local u1: number; u1 = obj.Health; print(u1)", "local health: number; health = obj.Health; print(health)")
 renameFixture("return function(p1: {surfaceGui: SurfaceGui, count: number?}) return p1.surfaceGui end",
     "return function(p1: {surfaceGui: SurfaceGui, count: number?}) return p1.surfaceGui end")
 -- Unsupported type expressions must leave every binding unchanged.
 renameFixture("local u1=obj.Health; local p1: typeof(u1)=u1; return p1", "local u1=obj.Health; local p1: typeof(u1)=u1; return p1")
+-- Strip ordinary comments at every depth, even when templates prevent formatting.
+local noisy = [[-- header
+local text = `literal -- upvalues: keep {if true then `nested {"-- keep"}` else "}"}`
+local function work() -- Line: 42, Name: work
+    -- Upvalues : u5 (ref), u1 (copy)
+    -- unrelated decompiler note
+    local value = 1--[=[arbitrary block comment]=]+2
+    return text, value -- trailing metadata
+end
+return work()]]
+local clean = apply(noisy, true, nil, true)
+for _, unwanted in ipairs({"-- header", "-- Line:", "-- Upvalues", "unrelated decompiler", "arbitrary block", "trailing metadata"}) do
+    equal(clean:find(unwanted, 1, true), nil)
+end
+equal(clean:find('`literal -- upvalues: keep {if true then `nested {"-- keep"}` else "}"}`', 1, true) ~= nil, true)
+equal(apply(clean, true, nil, true), clean)
+local withoutComments = apply("--!strict\nlocal x=1--[=[noise]=]+2; -- note\nreturn x", false, nil, true)
+equal(withoutComments:find("--!strict", 1, true) == 1, true)
+equal(assert(load(withoutComments))(), 3)
+equal(apply("-- Upvalues : no executable source", true, nil, true), "-- Upvalues : no executable source")
 print(("Passed %d source formatter and name guessing checks"):format(checks))

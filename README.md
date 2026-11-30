@@ -137,7 +137,7 @@ local x = 1;
 print(x)
 ```
 
-Formatting preserves token spelling, literal contents, body comments, and CRLF
+Formatting preserves token spelling, literal contents, Luau directives, and CRLF
 line endings. Name guessing only replaces resolved variable identifiers. Semicolons stay in place to preserve statement boundaries. This is
 not a full parser: it does not wrap long expressions or expand every form of
 minified code. Scripts with backtick interpolation, ambiguous conditional
@@ -151,9 +151,11 @@ before formatting, including supported Luau parameter and local type annotations
 The outer returned module factory's `u1` parameter becomes `_p` (or `_p2` when
 needed to avoid a collision), including all captured references.
 
-Exported scripts omit leading ordinary header comments and decompiler `Line:`
-and `upvalues:` metadata. Luau directives, string literals, useful body comments,
-and comment-only failure diagnostics remain intact. Raw source caches are unchanged.
+Exported scripts omit ordinary comments throughout the source, including headers,
+inline line-number metadata, and nested upvalue/decompiler notes. Luau directives,
+string literals (including interpolated templates), and comment-only failure
+diagnostics remain intact. Template contents remain opaque; comments inside template
+expressions are preserved. Raw source caches are unchanged.
 `AnnotateGuessedNames` now defaults to `false` for a clean script header. Setting
 it to `true` explicitly retains optional inference trace comments.
 
