@@ -4506,9 +4506,9 @@ end
 --- @field DecompileTimeout number -- How many seconds one decompile call can take. If it takes longer, the script stops waiting and writes a timeout message in `Source`. Set to -1 to disable the timeout. ___Default:___ 10
 --- @field BytecodeTimeout number -- How many seconds a `getscriptbytecode` call can take. If it takes longer, the script stops waiting and skips the bytecode for that script. Set to -1 to disable the timeout. ___Default:___ 3
 --- @field DecompileIgnore {Instance | string} | {[Instance | string]: boolean | {[string]: boolean}} -- Skip decompiling matched [Instance]s and their children. `Source` becomes a short ignored message. You can pass an [Instance], a class name, or `ClassName = {Name1, Name2}`. Set an [Instance] to `false` to skip only that instance, not its children. ___Default:___ {TextChatService}
---- @field GuessVariableNames boolean -- Guess descriptive names for generated uN/vN locals and parameters from assignments, API calls, and context usage. Uses lexical scopes and avoids collisions. Skips unsupported syntax; leaves ambiguous names unchanged. Does not modify SourceCache entries or decompile cache. ___Default:___ false
---- @field FormatSource boolean | ((source: string, instance: Instance) -> string) -- Format saved source with indentation, operator spacing, statement breaks, and section spacing, or use a custom formatter. Preserves tokens and literal contents; skips interpolated strings and ambiguous conditional expressions. Errors or invalid results preserve the original source. Does not change SourceCache entries or the decompile cache. ___Default:___ false
---- @field SourceCache {[Instance]: string} | false -- Source text to use for these scripts as-is instead of decompiling them. ___Default:___ false
+--- @field GuessVariableNames boolean -- Always enabled. Caller values are ignored. Guesses descriptive uN/vN local and parameter names using lexical scopes and collision checks; ambiguous names and unsupported syntax remain unchanged. Applies to SourceCache output without modifying cached values. ___Default:___ true
+--- @field FormatSource boolean -- Always enabled. Caller values (including custom functions) are ignored. Formats exported source, including SourceCache output. Unsupported constructs and errors retain the original source. Cached values remain unchanged. ___Default:___ true
+--- @field SourceCache {[Instance]: string} | false -- Source text to use for these scripts instead of decompiling them. The exported copy receives formatting and inferred names; the supplied cache stays unchanged. ___Default:___ false
 --- @field DecompileJobless boolean -- Only use scripts that are already in the decompile cache. Missing scripts get a short not-found message. This turns on `scriptcache`. ___Default:___ false
 --- @field scriptcache boolean -- If the executor supports `getscriptbytecode`, cache decompiled code. This avoids decompiling the same script twice. The cache stays after the script reloads. ___Default:___ true
 --- @field RecoverScriptsFromAssets boolean -- Recover the original `Source` of scripts that were published as assets. Changes made after publishing are not included. ___Default:___ true
@@ -4676,8 +4676,8 @@ local function synsaveinstance(...)
 		SaveBytecode = false,
 		BytecodeTimeout = 3,
 		SourceCache = false,
-		FormatSource = false,
-		GuessVariableNames = false,
+		FormatSource = true,
+		GuessVariableNames = true,
 
 		__DEBUG_MODE = false,
 
@@ -5765,7 +5765,7 @@ local function synsaveinstance(...)
 		end
 		local userSource = SourceCache and SourceCache[instance] -- * SourceCache option: user-supplied source wins over decompiling
 		if userSource then
-			return userSource
+			return formatScriptSource(userSource, true, instance, true)
 		end
 		local value
 		local linkedKey
@@ -5847,7 +5847,8 @@ local function synsaveinstance(...)
 			.. assetSourceBlock
 			.. value
 
-		return formatScriptSource(value, OPTIONS.FormatSource, instance, OPTIONS.GuessVariableNames)
+		-- Readability is mandatory; caller-supplied options cannot disable it.
+		return formatScriptSource(value, true, instance, true)
 	end
 
 	local function replaceClassName(instance, InstanceName, ClassName)

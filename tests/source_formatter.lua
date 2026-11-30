@@ -148,12 +148,12 @@ instance.IsA = function(_, name)
 end
 local selectSource = assert(load(sourceFor .. "\nreturn sourceFor", "sourceFor", "t", sourceEnv))()
 equal(selectSource(instance, true), "-- Ignored")
-equal(selectSource(instance), "-- user source\n") -- Explicit SourceCache stays as-is.
+equal(selectSource(instance), "-- user source\n") -- Comment-only cached source remains valid.
 sourceEnv.SourceCache = false
 local exported = selectSource(instance)
 equal(exported:sub(-#"if x then\n\trun()\nend"), "if x then\n\trun()\nend")
 sourceEnv.OPTIONS.FormatSource = false
-equal(selectSource(instance):sub(-#original), original)
+equal(selectSource(instance):sub(-#"if x then\n\trun()\nend"), "if x then\n\trun()\nend")
 sourceEnv.OPTIONS.FormatSource = true
 sourceEnv.SaveBytecode = function()
 	return "--[=[\n  bytecode end then\n]=]\n"
@@ -293,12 +293,35 @@ sourceEnv.ldecompile = function()
 end
 assert(
 	selectSource(instance):find(
-		"local completedEvents=context.PlayerData.completedEvents; return completedEvents",
+		"local completedEvents = context.PlayerData.completedEvents;\n\nreturn completedEvents",
 		1,
 		true
 	)
 )
 sourceEnv.SourceCache = { [instance] = "local u3=context.PlayerData.completedEvents; return u3" }
-equal(selectSource(instance), sourceEnv.SourceCache[instance])
+equal(selectSource(instance), "local completedEvents = context.PlayerData.completedEvents;\n\nreturn completedEvents")
+equal(sourceEnv.SourceCache[instance], "local u3=context.PlayerData.completedEvents; return u3")
+
+local supplied = sourceEnv.SourceCache[instance]
+local expectedOutput = "local completedEvents = context.PlayerData.completedEvents;\n\nreturn completedEvents"
+for _, options in ipairs({
+	{},
+	{ FormatSource = false, GuessVariableNames = false },
+	{ FormatSource = true, GuessVariableNames = false },
+	{ FormatSource = false, GuessVariableNames = true },
+	{
+		FormatSource = function()
+			error("Custom formatter must be ignored")
+		end,
+		GuessVariableNames = false,
+	},
+}) do
+	sourceEnv.OPTIONS = options
+	equal(selectSource(instance), expectedOutput)
+	equal(sourceEnv.SourceCache[instance], supplied)
+	sourceEnv.SourceCache = false
+	equal(selectSource(instance):sub(-#expectedOutput), expectedOutput)
+	sourceEnv.SourceCache = { [instance] = supplied }
+end
 
 print(("Passed %d source formatter and name guessing checks"):format(checks))

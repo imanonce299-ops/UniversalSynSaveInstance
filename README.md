@@ -8,16 +8,23 @@ local Params = {
  SSI = "saveinstance",
 }
 local synsaveinstance = loadstring(game:HttpGet(Params.RepoURL .. Params.SSI .. ".luau", true), Params.SSI)()
-local Options = { FormatSource = true, GuessVariableNames = true } -- Documentation here https://luau.github.io/UniversalSynSaveInstance/api/SynSaveInstance
+local Options = {} -- Documentation here https://luau.github.io/UniversalSynSaveInstance/api/SynSaveInstance
 synsaveinstance(Options)
 ```
 
 ## Luau source formatting
 
-Set `FormatSource = true` to indent exported script source with tabs. Formatting
-is off by default and works for both binary and XML saves. The formatter runs
-after source selection, so cached decompiler results stay unchanged. Explicit
-`SourceCache` entries are saved as-is.
+Source formatting and inferred variable names are always enabled for binary and
+XML saves. No options are required:
+
+```lua
+synsaveinstance({})
+```
+
+`FormatSource` and `GuessVariableNames` remain recognized for compatibility, but
+all supplied values are ignored, including `false` and custom formatter functions.
+The exported copy is processed even when it comes from `SourceCache`; cached
+source values are never modified.
 
 The built-in formatter adds:
 
@@ -33,21 +40,16 @@ local x = 1;
 print(x)
 ```
 
-Token spelling, literal contents, block comments, and CRLF line endings are
-preserved. Semicolons stay in place to preserve statement boundaries. This is
+Formatting preserves token spelling, literal contents, block comments, and CRLF
+line endings. Name guessing only replaces resolved variable identifiers. Semicolons stay in place to preserve statement boundaries. This is
 not a full parser: it does not wrap long expressions or expand every form of
 minified code. Scripts with backtick interpolation, ambiguous conditional
 expressions, or unbalanced blocks are preserved unchanged.
 
 ### Guessed variable names
 
-Enable `GuessVariableNames = true` to replace generated `uN`/`vN` local variables
-and parameters with descriptive guesses. This option is off by default and works
-with or without `FormatSource`:
-
-```lua
-synsaveinstance({ FormatSource = true, GuessVariableNames = true })
-```
+Generated `uN`/`vN` local variables and parameters receive descriptive guesses
+when the source provides enough clues. This always runs before formatting.
 
 Examples of inference:
 
@@ -67,24 +69,9 @@ These are inferred labels, not recovered original names. A limited parser suppor
 common decompiled Lua/Luau statements, generalized iteration, and compound
 assignments. Unsupported syntax (including type annotations, type assertions,
 generic functions, conditional expressions, and backtick interpolation) leaves
-**all names in that script** unchanged. Explicit `SourceCache` entries are saved
-as-is, and the shared decompiler cache is never renamed. Custom formatters receive
-the inferred source when both options are enabled.
-
-You can supply a function for other formatting styles:
-
-```lua
-synsaveinstance({
-    FormatSource = function(source, instance)
-        return myLuauFormatter(source)
-    end,
-})
-```
-
-The function receives the exported source (including save metadata comments) and
-the script Instance. Return formatted source as a string. If formatting throws,
-returns a non-string, or returns an empty string for nonempty source, the save
-keeps the original source and emits a warning.
+**all names in that script** unchanged. Explicit `SourceCache` entries pass
+through the same readability pass on export. The supplied `SourceCache` and shared
+decompiler cache remain unchanged.
 
 To run the formatter checks from the repository root:
 
