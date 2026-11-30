@@ -130,6 +130,10 @@ local sourceFor = assert(
 	implementation:match("(local function sourceFor%(instance, ldIgnoring%).-)\n\tlocal function replaceClassName")
 )
 local sourceEnv = setmetatable({
+	report = { Count = function() end },
+	reportPath = function()
+		return "test script"
+	end,
 	SourceCache = { [instance] = "-- user source\n" },
 	OPTIONS = { FormatSource = true },
 	RecoverScriptsFromAssets = false,
@@ -323,5 +327,21 @@ for _, options in ipairs({
 	equal(selectSource(instance):sub(-#expectedOutput), expectedOutput)
 	sourceEnv.SourceCache = { [instance] = supplied }
 end
+
+local annotated = apply("--!strict\nlocal u3 = context.PlayerData.completedEvents; return u3", false, nil, true, true)
+equal(annotated:sub(1, 10), "--!strict\n")
+equal(
+	annotated:find("-- USSI inference: u3 -> completedEvents; original declaration line 2; heuristic name", 1, true)
+		~= nil,
+	true
+)
+equal(annotated:find("local completedEvents = context.PlayerData.completedEvents", 1, true) ~= nil, true)
+equal(apply(annotated, false, nil, true, true), annotated)
+local shadowAnnotated =
+	apply("local u1=obj.Health; do local u1=obj.Speed; print(u1) end; return u1", false, nil, true, true)
+equal(shadowAnnotated:find("u1 -> health", 1, true) ~= nil, true)
+equal(shadowAnnotated:find("u1 -> speed", 1, true) ~= nil, true)
+local semantic = "local obj={Health=4};local u1=obj.Health;local function f()return u1 end;return f()"
+equal(assert(load(apply(semantic, true, nil, true, true)))(), assert(load(semantic))())
 
 print(("Passed %d source formatter and name guessing checks"):format(checks))

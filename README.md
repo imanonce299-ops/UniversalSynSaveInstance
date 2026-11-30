@@ -24,6 +24,82 @@ of final chunk emission, so it does not remain on the initial 32-byte header.
 The label reserves enough width for these details. Uninterruptible engine calls
 can still pause updates until the call returns.
 
+## Save reports and output validation
+
+Each save embeds a `SaveReport` ModuleScript with collection details. File exports
+also write `<output path>.report.json` with the **final** result. The most recent
+report is available immediately in the executor session:
+
+```lua
+local environment = getgenv and getgenv() or _G
+local report = environment.USSI.LastReport
+print(report.status, report.captureStatus, report.validation.readback)
+```
+
+Reports include saved instances/scripts, generated modules, nil instances, cached
+and resumed sources, ignored objects/fields, unreadable and dropped property
+values, failed decompiles, script syntax errors, unavailable server sources,
+terrain coverage/status, and checkpoint problems. Counts remain complete;
+example paths/messages are capped at 100 per category to keep reports manageable.
+Categories describe encountered events and may overlap. Unknown or never-loaded
+objects cannot be counted. `SaveReport = false` disables report artifacts, while
+`USSI.LastReport` remains available. Callbacks receive a third `report` argument.
+
+Before delivery, the exporter checks binary headers, chunk boundaries,
+class/parent/end framing, or XML tag/CDATA structure, and computes an Adler-32
+checksum. File readback must match the expected bytes/checksum before the status
+says **Verified file**. This detects truncation and accidental byte corruption;
+it is not a cryptographic signature or an engine import test. Compressed payloads
+receive framing and byte-integrity checks, not semantic decompression validation.
+When `readfile` is unavailable, or the destination is a callback/clipboard, the
+report explicitly says `written-unverified` rather than claiming readback passed.
+A verified file may still have capture omissions; check `captureStatus`, counts,
+warnings, and terrain metadata. Decompiler output is compiled without running it
+when `loadstring` is available; syntax errors are retained for inspection and are
+not saved as successful decompile checkpoints.
+
+The embedded report is serialized before final file validation, so its validation
+state is pending. The sidecar and `USSI.LastReport` contain the final outcome.
+Reports use UTC capture/completion timestamps.
+
+## Recovering interrupted saves
+
+`Resume = true` is the default. Successful raw decompiles are checkpointed in
+`ussi_cache/SOURCE_<PlaceId>.jsonl`, keyed by exact bytecode. A later run can reuse
+that work even after reloading the exporter. Source reuse also requires the executor's
+`getscriptbytecode` API; prepared-file recovery does not need it. Failed or syntactically invalid
+outputs are not cached as successes, so a fresh capture retries them. Incomplete
+or corrupt source records are discarded while valid records are retained.
+
+Before writing a file, the exporter stages a complete, validated output snapshot
+in local segments and commits a journal whose updates are also readback-checked. If final writing is interrupted, rerun
+the same loader: a ready checkpoint for that place is verified and replayed before
+collecting a new snapshot. Already-written complete matching segments are reused;
+a partially written segment is rewritten. Corrupt segments are rejected before
+changing the destination. To recover only a prepared snapshot:
+
+```lua
+synsaveinstance({ ResumeOnly = true })
+-- With a specific output name:
+synsaveinstance({ FilePath = "my-save.rbxl", ResumeOnly = true })
+```
+
+`ResumeOnly` errors if no complete checkpoint is ready. `Resume = false` starts a
+fresh capture instead of replaying a prior snapshot. An explicit different output
+path or incompatible explicitly selected file format also starts a new capture. Automatic replay is disabled for unpublished
+places (`PlaceId == 0`) unless a path or `ResumeOnly` is explicitly provided.
+
+A prepared checkpoint is the **original encoded snapshot**, including any source
+failures reported in that capture; replay does not merge a new live scene into it.
+If interruption happens before staging is complete, the next run rebuilds output
+and can still reuse successful source checkpoints. Durable recovery needs
+`readfile`, `writefile`, `isfile`, writable `ussi_cache/`, and file output. Without
+those capabilities, normal exporting continues with an explicit resume warning.
+Only one concurrent save owns the per-place checkpoint. Successful output staging
+is cleaned up; without `delfile`, segment contents are blanked and a verified
+journal is left behind. Interrupted incomplete staging can leave old segment
+files. Source checkpoints remain available for subsequent captures.
+
 ## Nil instances
 
 `NilInstances` is always enabled, including model saves. `NilInstances = false`,
@@ -71,6 +147,18 @@ expressions, or unbalanced blocks are preserved unchanged.
 
 Generated `uN`/`vN` local variables and parameters receive descriptive guesses
 when the source provides enough clues. This always runs before formatting.
+`AnnotateGuessedNames = true` adds trace comments by default:
+
+```lua
+-- USSI inference: u3 -> completedEvents; original declaration line 2; heuristic name
+local completedEvents = context.PlayerData.completedEvents
+```
+
+The line number refers to the captured input before renaming (including save
+metadata), not a recovered developer source line. Leading Luau directives are
+preserved. Each shadowed binding gets its own annotation; running the pass again
+does not duplicate the comments. Set `AnnotateGuessedNames = false` to omit the
+comments while keeping name inference enabled.
 
 Examples of inference:
 
@@ -144,24 +232,86 @@ the original full extents.** Merely requiring the module does not change terrain
 The native snapshot keeps its original voxel bytes without the tables' occupancy
 quantization; the tables use base material names rather than custom slot indices.
 
-Automatic table discovery currently requires executor access to the hidden
-`SmoothGrid` property and its version-one sparse chunk format. The snapshot is
-captured independently. Expanded terrain asset maps are not yet supported by this
-exporter. Unsupported formats or failed reads set
-`metadata.chunkDataComplete = false`, leave no misleading partial chunk tables,
-and record `metadata.issue`. `metadata.nativeSnapshotVerified` separately reports
-whether the native snapshot's voxel bytes could be read for serialization;
-`Restore` refuses an unverified snapshot. Check both status fields instead of
-assuming an empty chunk table means the world has no terrain.
+Automatic slice discovery uses the hidden `SmoothGrid` version-one sparse index.
+The exporter also preserves readable expanded terrain `VoxelGridAssetContentMap`
+values in the actual file using binary type `0x23`, or inline base64 JSON entries
+in XML. Supported executor representations are raw tables, JSON/base64 entries,
+and binary wire strings/buffers. Default empty expanded maps are omitted so they cannot replace concrete legacy
+voxel grids; exporter-owned snapshots use a separate property bucket.
+Binary output also preserves bundle references;
+XML rejects maps with bundle references rather than silently dropping them.
+
+Expanded voxel payloads are treated as opaque engine data, including unfamiliar
+fragment versions. They are not misinterpreted as legacy cell bytes. When readable,
+`TerrainData.ExpandedData` archives the map and exposes lazy fragment readers:
+
+```lua
+local expanded = terrainData.ExpandedData
+if expanded then
+    for key, entry in pairs(expanded.entries) do
+        local rawBytes = entry.Read() -- decodes base64, checks byte count/checksum
+        -- entry.ReadBase64(), entry.bytes, entry.checksum are also available.
+    end
+end
+```
+
+Payload constants are split into small child modules. Requiring `TerrainData`
+loads fragment metadata, not every fragment's byte payload. A reference-only map
+retains its `bundleAssetId`; it does not pretend the referenced bytes are local.
+Importing a bundle reference still needs access to that bundle. A reference-only
+native snapshot is not marked verified unless CopyRegion also exposed concrete
+legacy voxel bytes.
+
+For readable voxel tables in expanded terrain, use public voxel reads over
+explicit world-space regions:
+
+```lua
+synsaveinstance({
+    TerrainRegions = {
+        Region3.new(Vector3.new(-512, -128, -512), Vector3.new(512, 256, 512)),
+    },
+})
+```
+
+Requested regions are grid-aligned, read in small tiles, and marked with
+`metadata.coverage = "requested world-space regions"`; they are not claimed to be
+whole-world slice coverage. Full native/map capture still runs separately.
+
+Check `metadata.chunkDataComplete`, `expandedDataPreserved`, `fragmentCount`,
+`expandedReferenceOnly`, `nativeSnapshotVerified`, and `issue`. Expanded raw map
+preservation can succeed while automatic readable slices remain unavailable.
+Unsupported/unreadable data and failed voxel reads are reported, partial slice
+tables are cleared, and unverified snapshots cannot be restored through `Restore`.
+Neither an empty table nor a valid file checksum proves that inaccessible terrain
+was captured. The report records those limitations.
 
 Only terrain available to the running process can be captured. A streaming client
 cannot include terrain that has never loaded or has streamed out. For complete
 place coverage, export where all terrain is available (for example, the server).
 The exporter never teleports players or guesses unobserved terrain.
 
-Terrain checks: `lua tests/terrain_export.lua`. Progress checks: `lua tests/save_progress.lua`. The sparse index format references
-[the independent SmoothGrid investigation](https://github.com/TamedTornado/RobloxToolchain/blob/master/docs/terrain-format.md);
-terrain API contracts follow [Roblox's Terrain documentation](https://create.roblox.com/docs/reference/engine/classes/Terrain).
+## Checks
+
+```sh
+lua tests/source_formatter.lua
+lua tests/terrain_export.lua
+lua tests/save_progress.lua
+lua tests/save_tools.lua
+lua tests/asset_maps.lua
+python tests/serializer_integration.py /path/to/luau
+```
+
+The integration test executes the actual binary/XML emitters with Luau's buffer
+library, verifies expanded property bytes and deferred report ordering, stages and
+recovers actual output, and independently parses XML/binary framing and checksums
+with Python. It uses mocked filesystem/JSON/scene inputs and does not engine-load
+an exported place. An optional independent Rojo SmoothGrid fixture can be passed
+as the first argument to `tests/terrain_export.lua`.
+
+The sparse index references [the independent SmoothGrid investigation](https://github.com/TamedTornado/RobloxToolchain/blob/master/docs/terrain-format.md).
+Expanded map wire contracts follow [rbx-dom's binary documentation](https://github.com/rojo-rbx/rbx-dom/blob/master/docs/binary.md#assetcontentmap)
+and [XML documentation](https://github.com/rojo-rbx/rbx-dom/blob/master/docs/xml.md#assetcontentmap).
+Public voxel API contracts follow [Roblox's Terrain documentation](https://create.roblox.com/docs/reference/engine/classes/Terrain).
 
 # 💖 Support Us & Our Work
 

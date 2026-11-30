@@ -34,7 +34,7 @@ end
 -- BEGIN SOURCE FORMATTER
 -- A deliberately limited parser: unsupported grammar leaves all names unchanged.
 -- Bindings are resolved before replacements, including captures and shadowing.
-local function guessLuauVariableNames(source, lexemes)
+local function guessLuauVariableNames(source, lexemes, annotate)
 	local tokens, occupied, bindings = {}, { self = true, _ENV = true }, {}
 	local keywords = {}
 	for word in
@@ -455,7 +455,7 @@ local function guessLuauVariableNames(source, lexemes)
 	if not ok then
 		return source
 	end
-	local edits = {}
+	local edits, inferences = {}, {}
 	for _, binding in ipairs(bindings) do
 		if string.match(binding.name, "^[uv]%d+$") then
 			local contextMembers = 0
@@ -485,6 +485,7 @@ local function guessLuauVariableNames(source, lexemes)
 					suffix = suffix + 1
 				end
 				occupied[name] = true
+                inferences[#inferences + 1] = {old = binding.name, name = name, line = binding.refs[1].line or 1}
 				for _, token in ipairs(binding.refs) do
 					table.insert(edits, { token = token, name = name })
 				end
@@ -501,16 +502,32 @@ local function guessLuauVariableNames(source, lexemes)
 		start = edit.token.finish + 1
 	end
 	table.insert(parts, string.sub(source, start))
-	return table.concat(parts)
+    local renamed = table.concat(parts)
+    if annotate and #inferences > 0 then
+        local newline = string.find(source, "\r\n", 1, true) and "\r\n" or "\n"
+        local comments = {}
+        for _, inferred in ipairs(inferences) do
+            comments[#comments + 1] = "-- USSI inference: " .. inferred.old .. " -> " .. inferred.name
+                .. "; original declaration line " .. inferred.line .. "; heuristic name"
+        end
+        local offset = 1
+        while string.sub(renamed, offset, offset + 2) == "--!" do
+            local finish = string.find(renamed, "\n", offset, true)
+            if not finish then offset = #renamed + 1; break end
+            offset = finish + 1
+        end
+        renamed = string.sub(renamed, 1, offset - 1) .. table.concat(comments, newline) .. newline .. string.sub(renamed, offset)
+    end
+	return renamed
 end
 
 -- Preserve token spelling and literal contents while improving whitespace.
-local function formatLuauSource(source, reflowed, guessNames)
+local function formatLuauSource(source, reflowed, guessNames, annotate)
 	local lines, tokens, protected, lexemes = {}, {}, {}, {}
 	local line, position, length = 1, 1, #source
 	local function consume(finish, literal, token)
 		if token then
-			table.insert(lexemes, { text = token, start = position, finish = finish })
+			table.insert(lexemes, { text = token, start = position, finish = finish, line = line })
 		end
 		local chunk = string.sub(source, position, finish)
 		for _ in string.gmatch(chunk, "\n") do
@@ -641,7 +658,7 @@ local function formatLuauSource(source, reflowed, guessNames)
 	end
 
 	if guessNames then
-		return guessLuauVariableNames(source, lexemes)
+		return guessLuauVariableNames(source, lexemes, annotate)
 	end
 
 	local stack = {}
@@ -843,9 +860,9 @@ local function formatLuauSource(source, reflowed, guessNames)
 	return table.concat(lines, "\n")
 end
 
-local function formatScriptSource(source, formatter, instance, guessNames)
+local function formatScriptSource(source, formatter, instance, guessNames, annotate)
 	if guessNames then
-		local ok, renamed = pcall(formatLuauSource, source, false, true)
+		local ok, renamed = pcall(formatLuauSource, source, false, true, annotate)
 		if ok then
 			source = renamed
 		end
@@ -867,6 +884,463 @@ local function formatScriptSource(source, formatter, instance, guessNames)
 	return source
 end
 -- END SOURCE FORMATTER
+
+
+-- BEGIN SAVE TOOLS
+local SaveTools = {}
+do
+	function SaveTools.checksum(chunks, yieldIfDue)
+		if type(chunks) == "string" then chunks = { chunks } end
+		local a, b, size = 1, 0, 0
+		for _, chunk in ipairs(chunks) do
+			for index = 1, #chunk do
+				a = (a + string.byte(chunk, index)) % 65521
+				b = (b + a) % 65521
+				if yieldIfDue and index % 65536 == 0 then yieldIfDue() end
+			end
+			size = size + #chunk
+		end
+		return string.format("%08x", b * 65536 + a), size
+	end
+
+	function SaveTools.report(placeId)
+		local report = { data = { version = 1, placeId = placeId, status = "preparing", counts = {}, samples = {},
+			validation = { level = "file framing and byte integrity", status = "pending" }, warnings = {}, sampleLimit = 100 } }
+		local seen = {}
+		function report:Count(category, key, detail, amount)
+			if key ~= nil then
+				seen[category] = seen[category] or {}
+				if seen[category][key] then return end
+				seen[category][key] = true
+			end
+			local data = self.data
+			data.counts[category] = (data.counts[category] or 0) + (amount or 1)
+			if detail then
+				data.samples[category] = data.samples[category] or {}
+				if #data.samples[category] < data.sampleLimit then
+					table.insert(data.samples[category], tostring(detail))
+				end
+			end
+		end
+		function report:Warn(message)
+            if seen.warnings and seen.warnings[tostring(message)] then return end
+			self:Count("warnings", tostring(message))
+			if #self.data.warnings < self.data.sampleLimit then table.insert(self.data.warnings, tostring(message)) end
+		end
+		return report
+	end
+
+	local function u32(s, offset)
+		local a, b, c, d = string.byte(s, offset, offset + 3)
+		assert(d, "Truncated integer")
+		return a + b * 256 + c * 65536 + d * 16777216
+	end
+
+	function SaveTools.validateOutput(chunks, binary, yieldIfDue)
+		local digest, length = SaveTools.checksum(chunks, yieldIfDue)
+		local result = { checksum = digest, bytes = length, format = binary and "binary" or "xml" }
+		if binary then
+			local index, offset, consumed = 1, 1, 0
+			local function read(count, skip)
+				assert(count >= 0 and consumed + count <= length, "Truncated binary chunk")
+				local parts = {}
+				while count > 0 do
+					local chunk = assert(chunks[index], "Missing binary segment")
+					local take = math.min(count, #chunk - offset + 1)
+					if not skip and take > 0 then table.insert(parts, string.sub(chunk, offset, offset + take - 1)) end
+					count, offset, consumed = count - take, offset + take, consumed + take
+					if offset > #chunk then index, offset = index + 1, 1 end
+				end
+				return not skip and table.concat(parts) or nil
+			end
+			local header = read(32)
+			assert(string.sub(header, 1, 16) == "<roblox!\137\255\r\n\26\n\0\0", "Invalid binary header/version")
+			assert(string.sub(header, 25, 32) == string.rep("\0", 8), "Invalid binary reserved bytes")
+			local classes, instances = u32(header, 17), u32(header, 21)
+			local instChunks, parentChunks, finished, compressed = 0, 0, false, 0
+			while consumed < length do
+				if yieldIfDue then yieldIfDue() end
+				local frame = read(16)
+				local name, packed, unpacked = string.sub(frame, 1, 4), u32(frame, 5), u32(frame, 9)
+				assert(u32(frame, 13) == 0, "Invalid chunk reserved bytes")
+				local payload = packed > 0 and packed or unpacked
+				if packed > 0 then compressed = compressed + 1 end
+				if name == "INST" then instChunks = instChunks + 1 end
+				if name == "PRNT" then parentChunks = parentChunks + 1 end
+				if name == "END\0" then
+					assert(packed == 0 and read(payload) == "</roblox>", "Invalid END chunk")
+					assert(consumed == length, "Bytes after END chunk")
+					finished = true
+				else
+					assert(not finished, "Chunk after END")
+					read(payload, true)
+				end
+			end
+			assert(finished and parentChunks == 1 and instChunks == classes, "Binary class/parent/end chunk mismatch")
+			result.classes, result.instances, result.compressedChunks = classes, instances, compressed
+		else
+			local source, stack, position, roots, items = table.concat(chunks), {}, 1, 0, 0
+			while position <= #source do
+				if yieldIfDue then yieldIfDue() end
+				local start = string.find(source, "<", position, true)
+				local text = string.sub(source, position, start and start - 1 or #source)
+				assert(#stack > 0 or not string.find(text, "%S"), "Text outside XML root")
+				if not start then break end
+				if string.sub(source, start, start + 8) == "<![CDATA[" then
+					assert(#stack > 0, "CDATA outside XML root")
+					position = assert(string.find(source, "]]>", start + 9, true), "Unclosed CDATA") + 3
+				elseif string.sub(source, start, start + 3) == "<!--" then
+					position = assert(string.find(source, "-->", start + 4, true), "Unclosed XML comment") + 3
+				elseif string.sub(source, start, start + 1) == "<?" then
+					position = assert(string.find(source, "?>", start + 2, true), "Unclosed XML declaration") + 2
+				else
+					local finish, quote = start + 1, nil
+					while finish <= #source do
+						local char = string.sub(source, finish, finish)
+						if quote then if char == quote then quote = nil end
+						elseif char == '"' or char == "'" then quote = char
+						elseif char == ">" then break end
+						finish = finish + 1
+					end
+					assert(finish <= #source and not quote, "Unclosed XML tag")
+					local tag = string.sub(source, start, finish)
+					local closing = string.match(tag, "^</([%w_:.-]+)%s*>$")
+					if closing then
+						assert(stack[#stack] == closing, "Mismatched XML closing tag")
+						table.remove(stack)
+					else
+						local name = assert(string.match(tag, "^<([%w_:.-]+)[%s/>]"), "Unsupported XML tag/declaration")
+						if #stack == 0 then
+							roots = roots + 1
+							assert(roots == 1 and name == "roblox" and string.match(tag, "version%s*=%s*['\"]4['\"]"), "Invalid XML root/version")
+						end
+						if name == "Item" then items = items + 1 end
+						if not string.match(tag, "/%s*>$") then table.insert(stack, name) end
+					end
+					position = finish + 1
+				end
+			end
+			assert(roots == 1 and #stack == 0, "Incomplete XML document")
+			result.instances = items
+		end
+		result.structurePassed = true
+		return result
+	end
+
+	function SaveTools.partPath(folder, journal, index)
+		assert(type(journal.id) == "string" and string.match(journal.id, "^[%w_-]+$"), "Invalid checkpoint id")
+		return folder .. "OUTPUT_" .. tostring(journal.placeId) .. "_" .. journal.id .. "_" .. index .. ".part"
+	end
+
+	function SaveTools.loadJournal(fs, pointer, decode, placeId)
+		if not fs.exists(pointer) then return nil end
+		local journal = decode(fs.read(pointer))
+		assert(type(journal) == "table" and journal.version == 1 and journal.placeId == placeId, "Invalid checkpoint/place")
+		assert(journal.status == "staging" or journal.status == "ready" or journal.status == "writing" or journal.status == "verified", "Invalid checkpoint status")
+        if journal.status == "verified" then return nil end
+        if journal.report then
+            assert(type(journal.report) == "table" and type(journal.report.counts) == "table"
+                and type(journal.report.warnings) == "table" and type(journal.report.samples) == "table"
+                and type(journal.report.sampleLimit) == "number", "Invalid checkpoint report")
+        end
+		assert(type(journal.path) == "string" and string.match(journal.path, "%.rbx[lm]x?$"), "Invalid checkpoint output path")
+		assert(type(journal.parts) == "table" and type(journal.bytes) == "number" and journal.bytes > 0, "Invalid checkpoint size")
+		local size = 0
+		for _, part in ipairs(journal.parts) do
+			assert(type(part.length) == "number" and part.length > 0 and part.length % 1 == 0 and type(part.hash) == "string", "Invalid checkpoint part")
+			size = size + part.length
+		end
+		if journal.status ~= "staging" then assert(size == journal.bytes, "Incomplete checkpoint manifest") end
+		return journal
+	end
+
+    function SaveTools.commitJournal(fs, pointer, encode, journal)
+        local text = encode(journal)
+        fs.write(pointer, text)
+        assert(fs.read(pointer) == text, "Checkpoint journal write/readback mismatch")
+    end
+
+	function SaveTools.stageOutput(fs, folder, pointer, encode, chunks, options)
+		local hash, bytes
+        if options.validation and options.validation.structurePassed then
+            hash, bytes = options.validation.checksum, options.validation.bytes
+        else hash, bytes = SaveTools.checksum(chunks, options.yieldIfDue) end
+		local journal = { version = 1, placeId = options.placeId, id = options.id, path = options.path,
+			binary = options.binary, bytes = bytes, hash = hash, status = "staging", parts = {}, report = options.report }
+		SaveTools.commitJournal(fs, pointer, encode, journal)
+		local pieces, size = {}, 0
+		local limit = options.segmentSize or 4194304
+		local function flush()
+			if size == 0 then return end
+			local data, index = table.concat(pieces), #journal.parts + 1
+			local partHash = SaveTools.checksum(data, options.yieldIfDue)
+			local path = SaveTools.partPath(folder, journal, index)
+			fs.write(path, data)
+			assert(fs.read(path) == data, "Checkpoint write/readback mismatch")
+			journal.parts[index] = { length = #data, hash = partHash }
+			SaveTools.commitJournal(fs, pointer, encode, journal)
+			pieces, size = {}, 0
+			if options.progress then options.progress("Checkpointing output", tostring(index) .. " segments") end
+		end
+		for _, chunk in ipairs(chunks) do
+			local offset = 1
+			while offset <= #chunk do
+				local take = math.min(limit - size, #chunk - offset + 1)
+				pieces[#pieces + 1] = string.sub(chunk, offset, offset + take - 1)
+				size, offset = size + take, offset + take
+				if size == limit then flush() end
+				if options.yieldIfDue then options.yieldIfDue() end
+			end
+		end
+		flush()
+		journal.status = "ready"
+		SaveTools.commitJournal(fs, pointer, encode, journal)
+		return journal
+	end
+
+	function SaveTools.resumeOutput(fs, folder, pointer, encode, journal, yieldIfDue, progress)
+		assert(journal.status == "ready" or journal.status == "writing", "Checkpoint is not ready to replay")
+		local function readPart(index)
+			local data = fs.read(SaveTools.partPath(folder, journal, index))
+			local hash, size = SaveTools.checksum(data, yieldIfDue)
+			local expected = journal.parts[index]
+			assert(expected and size == expected.length and hash == expected.hash, "Checkpoint segment corrupted")
+			return data
+		end
+		-- Validate all staged data before changing the destination.
+		local staged = {}
+		for index = 1, #journal.parts do staged[index] = readPart(index) end
+		local validation = SaveTools.validateOutput(staged, journal.binary, yieldIfDue)
+		assert(validation.checksum == journal.hash and validation.bytes == journal.bytes, "Checkpoint snapshot mismatch")
+		local existing = fs.exists(journal.path) and fs.read(journal.path) or ""
+		local prefix, offset = 0, 1
+		for index, data in ipairs(staged) do
+			if string.sub(existing, offset, offset + #data - 1) ~= data then break end
+			prefix, offset = index, offset + #data
+		end
+		journal.status = "writing"
+		SaveTools.commitJournal(fs, pointer, encode, journal)
+		if fs.append then
+			-- Discard an incomplete segment but keep the verified complete prefix.
+			if #existing ~= offset - 1 then fs.write(journal.path, string.sub(existing, 1, offset - 1))
+			elseif not fs.exists(journal.path) then fs.write(journal.path, "") end
+			for index = prefix + 1, #staged do
+				fs.append(journal.path, staged[index])
+				offset = offset + #staged[index]
+				journal.writtenParts = index
+				SaveTools.commitJournal(fs, pointer, encode, journal)
+				if progress then progress("Writing output", (offset - 1) .. "/" .. journal.bytes .. " bytes") end
+				if yieldIfDue then yieldIfDue() end
+			end
+		else fs.write(journal.path, table.concat(staged)) end
+		local readback = fs.read(journal.path)
+		local physical = SaveTools.validateOutput({ readback }, journal.binary, yieldIfDue)
+        assert(physical.bytes == journal.bytes and physical.checksum == journal.hash, "Final output readback mismatch")
+		journal.status = "verified"
+		SaveTools.commitJournal(fs, pointer, encode, journal)
+		validation.readback = "verified"
+		return validation, prefix
+	end
+
+	function SaveTools.cleanJournal(fs, folder, pointer, journal)
+		if not fs.remove then
+            for index = 1, #journal.parts do pcall(fs.write, SaveTools.partPath(folder, journal, index), "") end
+            return
+        end
+		for index = 1, #journal.parts do pcall(fs.remove, SaveTools.partPath(folder, journal, index)) end
+		pcall(fs.remove, pointer)
+	end
+
+	function SaveTools.scriptCache(fs, path, encode, decode, base64encode, onWarning)
+		local cache, index = {}, {}
+		local function remember(record)
+			assert(type(record) == "table" and record.version == 1 and type(record.bytecode) == "string"
+				and type(record.source) == "string" and SaveTools.checksum(record.source) == record.hash, "Invalid source checkpoint")
+			index[record.bytecode] = record.source
+		end
+		local lines, damaged = {}, false
+		if fs.exists(path) then
+			local text = fs.read(path)
+			local position = 1
+			while position <= #text do
+				local finish = string.find(text, "\n", position, true)
+				if not finish then damaged = true; break end
+				local line = string.sub(text, position, finish - 1)
+				local ok = pcall(function() remember(decode(line)) end)
+				if ok then lines[#lines + 1] = line .. "\n" else damaged = true end
+				position = finish + 1
+			end
+			if damaged then
+				fs.write(path, table.concat(lines))
+				if onWarning then onWarning("Recovered valid source checkpoints; ignored incomplete/corrupt records") end
+			end
+		end
+		function cache:Get(bytecode) return index[base64encode(bytecode)] end
+		function cache:Put(bytecode, source)
+			local key = base64encode(bytecode)
+			if index[key] == source then return true end
+			index[key] = source
+			if self.disabled then return false end
+			local ok, failure = pcall(function()
+				local record = { version = 1, bytecode = key, source = source, hash = SaveTools.checksum(source) }
+				local line = encode(record) .. "\n"
+				if fs.append then fs.append(path, line)
+				else fs.write(path, (fs.exists(path) and fs.read(path) or "") .. line) end
+			end)
+			if not ok then self.disabled = true; if onWarning then onWarning("Source checkpoint disabled: " .. tostring(failure)) end end
+			return ok
+		end
+		return cache
+	end
+end
+-- END SAVE TOOLS
+
+
+-- BEGIN ASSET CONTENT MAP
+-- Wire contracts: https://github.com/rojo-rbx/rbx-dom/blob/master/docs/binary.md#assetcontentmap
+local AssetMaps = {}
+do
+	local function bytes(value)
+		if type(value) == "string" then return value end
+		if typeof and typeof(value) == "buffer" then return buffer.tostring(value) end
+		error("AssetContentMap payload is not readable bytes")
+	end
+	function AssetMaps.normalize(raw, jsonDecode, base64Decode)
+        if typeof and typeof(raw) == "buffer" then raw = buffer.tostring(raw) end
+		local json = false
+		if type(raw) == "string" then
+			if string.match(raw, "^%s*[%[{]") then raw, json = assert(jsonDecode)(raw), true
+			else
+				local position = 1
+				local function number(count)
+					assert(position + count - 1 <= #raw, "Truncated AssetContentMap")
+					local result = 0
+					for i = 0, count - 1 do result = result + string.byte(raw, position + i) * 256 ^ i end
+					position = position + count
+					return result
+				end
+				local function stringValue()
+					local count = number(4)
+					assert(position + count - 1 <= #raw, "Truncated AssetContentMap string")
+					local result = string.sub(raw, position, position + count - 1)
+					position = position + count
+					return result
+				end
+				local flags, map = number(1), { entries = {} }
+				assert(flags <= 3, "Unsupported AssetContentMap flags")
+				if flags % 2 == 1 then map.bundleAssetId = stringValue() end
+				if flags >= 2 then
+					local count, high = number(4), number(4)
+					assert(high == 0 and count <= (#raw - position + 1) / 8, "Invalid AssetContentMap count")
+					for _ = 1, count do map.entries[#map.entries + 1] = { key = stringValue(), data = stringValue() } end
+				end
+				assert(position == #raw + 1, "Trailing AssetContentMap bytes")
+				raw = map
+			end
+		end
+		assert(type(raw) == "table", "Executor did not expose an AssetContentMap table/JSON/wire value")
+		local result, seen = { entries = {} }, {}
+		local bundle = raw.bundleAssetId or raw.bundle_asset_id
+		if bundle ~= nil then
+			if type(bundle) == "number" then assert(bundle >= 0 and bundle <= 9007199254740991 and bundle % 1 == 0, "Imprecise bundle id") end
+			bundle = tostring(bundle)
+			assert(string.match(bundle, "^%d+$"), "Invalid bundle id")
+			bundle = string.gsub(bundle, "^0+", "")
+			if bundle ~= "" then
+				assert(#bundle < 19 or #bundle == 19 and bundle <= "9223372036854775807", "Bundle id out of range")
+				result.bundleAssetId = bundle
+			end
+		end
+		local function entry(key, data)
+			assert(type(key) == "string" and not seen[key], "Invalid/duplicate AssetContentMap key")
+			data = bytes(data)
+			if json then data = bytes(assert(base64Decode)(data)) end
+			seen[key] = true
+			result.entries[#result.entries + 1] = { key = key, data = data }
+		end
+		if raw.entries or #raw > 0 then
+			for _, record in ipairs(raw.entries or raw) do entry(record.key, record.data) end
+		else
+			for key, data in pairs(raw) do
+				if key ~= "bundleAssetId" and key ~= "bundle_asset_id" then entry(key, data) end
+			end
+		end
+		table.sort(result.entries, function(a, b) return a.key < b.key end)
+		return result
+	end
+	function AssetMaps.present(map) return map and (map.bundleAssetId ~= nil or #map.entries > 0) end
+	function AssetMaps.writeBinary(sbuf, map)
+		local includeEntries = #map.entries > 0 or not map.bundleAssetId
+		sbuf:writeu8((map.bundleAssetId and 1 or 0) + (includeEntries and 2 or 0))
+		if map.bundleAssetId then sbuf:writeLenString(map.bundleAssetId) end
+		if includeEntries then
+			sbuf:writeu32(#map.entries); sbuf:writeu32(0)
+			for _, item in ipairs(map.entries) do sbuf:writeLenString(item.key); sbuf:writeLenString(item.data) end
+		end
+	end
+	function AssetMaps.writeXML(map, jsonEncode, base64Encode)
+		assert(not map.bundleAssetId, "AssetContentMap bundle references require Binary=true; XML cannot preserve them")
+		if #map.entries == 0 then return "[]", "AssetContentMap" end
+		local entries = {}
+		for _, item in ipairs(map.entries) do entries[#entries + 1] = { key = item.key, data = base64Encode(item.data) } end
+		local json = jsonEncode(entries)
+		json = string.gsub(string.gsub(string.gsub(json, "&", "&amp;"), "<", "&lt;"), ">", "&gt;")
+		return json, "AssetContentMap"
+	end
+	function AssetMaps.archive(map, base64Encode, yieldIfDue)
+		local descriptors = {}
+		for number, item in ipairs(map.entries) do
+			if yieldIfDue then yieldIfDue() end
+			local encoded, children = base64Encode(item.data), {}
+			for offset = 1, #encoded, 60000 do
+				children[#children + 1] = { name = "p" .. (#children + 1), source = "return " .. string.format("%q", string.sub(encoded, offset, offset + 59999)), children = {} }
+			end
+			local source = "local entry = {key=" .. string.format("%q", item.key) .. ",bytes=" .. #item.data .. ",checksum=" .. string.format("%q", SaveTools.checksum(item.data)) .. "}\n"
+				.. "function entry.ReadBase64() local parts={} for i=1," .. #children .. " do parts[i]=require(assert(script:FindFirstChild('p'..i))) end return table.concat(parts) end\n"
+				.. "return entry\n"
+			descriptors[#descriptors + 1] = { name = "fragment" .. number, source = source, children = children }
+		end
+		local source = "local data={entries={},bundleAssetId=" .. (map.bundleAssetId and string.format("%q", map.bundleAssetId) or "nil") .. "}\n"
+			.. "for _,child in ipairs(script:GetChildren()) do if child:IsA('ModuleScript') then local entry=require(child) data.entries[entry.key]=entry end end\n"
+            .. [=[
+local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local values = {}
+for index = 1, #alphabet do values[alphabet:sub(index,index)] = index-1 end
+local function decode(encoded)
+    assert(#encoded % 4 == 0, "Invalid fragment base64 length")
+    local parts = {}
+    for offset = 1, #encoded, 4 do
+        local chars = {encoded:sub(offset,offset),encoded:sub(offset+1,offset+1),encoded:sub(offset+2,offset+2),encoded:sub(offset+3,offset+3)}
+        local digits = {}
+        for index = 1, 4 do
+            assert(chars[index] ~= "=" or index >= 3 and offset+3 == #encoded, "Invalid fragment padding")
+            digits[index] = chars[index] == "=" and 0 or assert(values[chars[index]], "Invalid base64 character")
+        end
+        assert(chars[3] ~= "=" or chars[4] == "=", "Invalid fragment padding")
+        local packed = digits[1]*262144+digits[2]*4096+digits[3]*64+digits[4]
+        parts[#parts+1] = string.char(math.floor(packed/65536)%256)
+        if chars[3] ~= "=" then parts[#parts+1] = string.char(math.floor(packed/256)%256) end
+        if chars[4] ~= "=" then parts[#parts+1] = string.char(packed%256) end
+        if offset>1 and (offset-1)%65536==0 and task then pcall(task.wait) end
+    end
+    return table.concat(parts)
+end
+for _, entry in pairs(data.entries) do
+    local current = entry
+    function current.Read()
+        local raw = decode(current.ReadBase64())
+        local a,b=1,0
+        for index=1,#raw do a=(a+raw:byte(index))%65521; b=(b+a)%65521 end
+        assert(#raw==current.bytes and string.format("%08x",b*65536+a)==current.checksum, "Fragment checksum mismatch")
+        return raw
+    end
+end
+return data
+]=]
+		return { name = "ExpandedData", source = source, children = descriptors }
+	end
+end
+-- END ASSET CONTENT MAP
 
 
 -- BEGIN TERRAIN EXPORT
@@ -1082,66 +1556,97 @@ end
 return data
 ]==]
 
-local function terrainUsesExpandedData(instance, readHidden)
-    local ok, value = pcall(readHidden, instance, "VoxelGridAssetContentMap")
-    if not ok or value == nil then return false end
-    if type(value) == "table" then return next(value) ~= nil end
-    if type(value) == "string" then return #value > 0 end
-    return true
-end
-
-local function buildTerrainExport(terrain, readHidden, yieldIfDue, onSnapshot, onProgress)
+local function buildTerrainExport(terrain, readHidden, yieldIfDue, onSnapshot, onProgress, config)
+	config, onProgress = config or {}, onProgress or function() end
 	local chunks, issues = {}, {}
-    onProgress = onProgress or function() end
-	local snapshot, snapshotVerified, snapshotRaw
+	local function mapOf(instance)
+		local readable, raw = pcall(readHidden, instance, "VoxelGridAssetContentMap")
+		if not readable or raw == nil then return nil end
+		local ok, map = pcall(config.normalizeMap or AssetMaps.normalize, raw)
+		if not ok then issues[#issues + 1] = "Expanded terrain map unreadable: " .. tostring(map); return nil end
+		return map
+	end
+	local worldMap = mapOf(terrain)
+	local expanded = AssetMaps.present(worldMap) == true
+	local snapshot, snapshotRaw, snapshotMap, snapshotVerified
 	local extents = terrain.MaxExtents
 	local copied, result = pcall(terrain.CopyRegion, terrain, extents)
 	if copied then
 		snapshot = result
 		onSnapshot(snapshot)
+		snapshotMap = mapOf(snapshot)
 		local ok, raw = pcall(readHidden, snapshot, "SmoothGrid")
-		snapshotVerified = ok and type(raw) == "string" and #raw >= 2
-            and not terrainUsesExpandedData(snapshot, readHidden)
-        if snapshotVerified then snapshotRaw = raw end
+		if ok and type(raw) == "string" then snapshotRaw = raw end
+		-- A legacy snapshot may flatten expanded terrain. An expanded snapshot
+		-- can instead preserve its opaque asset map through the type-35 encoder.
+		snapshotVerified = (snapshotMap and not snapshotMap.bundleAssetId and #snapshotMap.entries > 0)
+            or snapshotRaw and #snapshotRaw >= (expanded and 3 or 2)
 		if not snapshotVerified then issues[#issues + 1] = "Native snapshot voxel bytes could not be verified" end
 	else issues[#issues + 1] = "CopyRegion failed: " .. tostring(result) end
 	local complete, failure = pcall(function()
-        assert(not terrainUsesExpandedData(terrain, readHidden), "Expanded terrain asset maps are not supported by this exporter")
 		onProgress("Indexing terrain", "reading chunk locations")
-		local regions = terrainChunkRegions(readHidden(terrain, "SmoothGrid"), yieldIfDue)
+		local regions = {}
+		if config.regions and #config.regions > 0 then
+			for _, region in ipairs(config.regions) do
+				region = region:ExpandToGrid(4)
+				regions[#regions + 1] = { minimum = (region.CFrame.Position - region.Size / 2) / 4, size = region.Size / 4 }
+			end
+		else
+			assert(not expanded, "Expanded terrain preserved as native fragments; readable slices require TerrainRegions")
+			regions = terrainChunkRegions(readHidden(terrain, "SmoothGrid"), yieldIfDue)
+			if #regions == 0 then
+				local ok, count = pcall(terrain.CountCells, terrain)
+				assert(not ok or count == 0, "Terrain has cells but its readable legacy chunk index is empty")
+			end
+		end
+		local seen = {}
 		for regionNumber, native in ipairs(regions) do
-            onProgress("Reading terrain", regionNumber .. "/" .. #regions .. " native chunks; " .. #chunks .. " voxel blocks")
 			local edge = native.edge
-			for x = 0, edge - 1, 16 do
-				for y = 0, edge - 1, 16 do
-					for z = 0, edge - 1, 16 do
+			local base = native.minimum or Vector3.new(native.min[1] * edge, native.min[2] * edge, native.min[3] * edge)
+			local dimensions = native.size or Vector3.new(edge, edge, edge)
+			for x = 0, dimensions.X - 1, 16 do
+				for y = 0, dimensions.Y - 1, 16 do
+					for z = 0, dimensions.Z - 1, 16 do
 						yieldIfDue()
-						local minimum = Vector3.new(native.min[1] * edge + x, native.min[2] * edge + y, native.min[3] * edge + z)
-						local size = Vector3.new(math.min(16, edge - x), math.min(16, edge - y), math.min(16, edge - z))
-						local region = Region3.new(minimum * 4, (minimum + size) * 4)
-						local channels = terrain:ReadVoxelChannels(region, 4, { "SolidMaterial", "SolidOccupancy", "LiquidOccupancy" })
-						local voxels = encodeTerrainVoxels(minimum, size, channels, yieldIfDue)
-						if voxels.count > 0 or voxels.liquid then chunks[#chunks + 1] = terrainVoxelSource(voxels) end
-                        onProgress("Reading terrain", regionNumber .. "/" .. #regions .. " native chunks; " .. #chunks .. " voxel blocks")
+						local minimum = base + Vector3.new(x, y, z)
+						local size = Vector3.new(math.min(16, dimensions.X - x), math.min(16, dimensions.Y - y), math.min(16, dimensions.Z - z))
+						local key = string.format("%g,%g,%g/%g,%g,%g", minimum.X, minimum.Y, minimum.Z, size.X, size.Y, size.Z)
+						if not seen[key] then
+							seen[key] = true
+							local region = Region3.new(minimum * 4, (minimum + size) * 4)
+							local channels = terrain:ReadVoxelChannels(region, 4, { "SolidMaterial", "SolidOccupancy", "LiquidOccupancy" })
+							local voxels = encodeTerrainVoxels(minimum, size, channels, yieldIfDue)
+							if voxels.count > 0 or voxels.liquid then chunks[#chunks + 1] = terrainVoxelSource(voxels) end
+						end
+						onProgress("Reading terrain", regionNumber .. "/" .. #regions .. " native chunks; " .. #chunks .. " voxel blocks")
 					end
 				end
 			end
 		end
 	end)
-	if not complete then
-		-- Never present an arbitrary prefix as a complete terrain-data export.
-		chunks = {}
-		issues[#issues + 1] = "Voxel tables unavailable: " .. tostring(failure)
-	end
+	if not complete then chunks = {}; issues[#issues + 1] = "Voxel tables unavailable: " .. tostring(failure) end
+	local archive
+	if expanded and config.base64Encode then archive = AssetMaps.archive(worldMap, config.base64Encode, yieldIfDue) end
 	local issue = #issues > 0 and table.concat(issues, "; ") or nil
-	local metadata = "{ chunkDataComplete = " .. tostring(complete)
-		.. ", chunkCount = " .. #chunks .. ", nativeSnapshotVerified = " .. tostring(snapshotVerified == true)
-		.. ", coverage = 'terrain available to this process', occupancyScale = 255, issue = "
-		.. (issue and string.format("%q", issue) or "nil") .. " }"
-	local source = string.gsub(TERRAIN_MODULE_BODY, "METADATA", function() return metadata end)
-	source = string.gsub(source, "ORIGIN", function() return string.format("%d, %d, %d", extents.Min.X, extents.Min.Y, extents.Min.Z) end)
-	return source, chunks, snapshot, issue, snapshotRaw
+	local metadata = {
+		chunkDataComplete = complete, chunkCount = #chunks, nativeSnapshotVerified = snapshotVerified == true,
+		coverage = config.regions and #config.regions > 0 and "requested world-space regions" or "terrain available to this process",
+		occupancyScale = 255, expandedDataPreserved = expanded, fragmentCount = expanded and #worldMap.entries or 0,
+		bundleAssetId = expanded and worldMap.bundleAssetId or nil,
+        expandedReferenceOnly = expanded and worldMap.bundleAssetId ~= nil and #worldMap.entries == 0, issue = issue,
+	}
+	local keys, fields = {}, {}
+	for key in pairs(metadata) do keys[#keys + 1] = key end
+	table.sort(keys)
+	for _, key in ipairs(keys) do
+		local value = metadata[key]
+		fields[#fields + 1] = key .. " = " .. (type(value) == "string" and string.format("%q", value) or tostring(value))
+	end
+	local source = string.gsub(TERRAIN_MODULE_BODY, "ORIGIN", function() return string.format("%d, %d, %d", extents.Min.X, extents.Min.Y, extents.Min.Z) end)
+	source = string.gsub(source, "METADATA", function() return "{ " .. table.concat(fields, ", ") .. " }" end)
+	return source, chunks, snapshot, issue, snapshotRaw, archive, snapshotMap, worldMap, metadata
 end
+
 -- END TERRAIN EXPORT
 
 
@@ -1353,7 +1858,7 @@ local Type_Ids = {
 	["Font"] = 32,
 	["SecurityCapabilities"] = 33,
 	["Content"] = 34,
-	-- ["AssetContentMap"] = 35, -- TODO
+	["AssetContentMap"] = 35,
 }
 
 local Attribute_Type_Ids =
@@ -2314,6 +2819,12 @@ setmetatable(Attribute_Encoders, {
 })
 
 local Binary_Encoders = {
+    AssetContentMap = function(sbuf, vals, n)
+        for i = 1, n do
+            local map = AssetMaps.normalize(vals[i], function(text) return service.HttpService:JSONDecode(text) end, base64decode)
+            AssetMaps.writeBinary(sbuf, map)
+        end
+    end,
 	["string"] = function(sbuf, vals, n)
 		local total = 4 * n
 		for i = 1, n do
@@ -2657,6 +3168,10 @@ end
 
 local XML_Encoders
 XML_Encoders = {
+    AssetContentMap = function(raw)
+        local map = AssetMaps.normalize(raw, function(text) return service.HttpService:JSONDecode(text) end, base64decode)
+        return AssetMaps.writeXML(map, function(value) return service.HttpService:JSONEncode(value) end, base64encode)
+    end,
 	_cdata = function(raw) -- ? Normally Roblox doesn't use CDATA unless the string has newline characters (\n); We rather CDATA everything for sake of speed
 		return "<![CDATA[" .. raw .. "]]>"
 	end,
@@ -4810,7 +5325,12 @@ end
 --- @field Object Instance | false -- Save this [Instance] instead of the whole place. The script saves a model if you do not set `IsModel = false`. If you pass `game`, it saves the place and uses `full` mode. You must pass an [Instance], not a name. ___Default:___ false
 --- @field IsModel boolean -- Save a model (`.rbxm`/`.rbxmx`) instead of a place (`.rbxl`/`.rbxlx`). `Object` turns this on unless you set it yourself. Passing a list of Instances as an argument also turns it on. ___Default:___ false
 --- @field ShowStatus boolean -- Show a status label on the screen. It shows the size while saving, then the final size and time. ___Default:___ true
---- @field SaveTerrainData boolean -- Add a TerrainData ModuleScript containing a full native terrain snapshot and chunked voxel tables when SmoothGrid v1 can be read. Captures terrain available to this process; streaming may limit clients. No map bounds are needed. Reports unavailable data in module metadata. ___Default:___ true
+--- @field AnnotateGuessedNames boolean -- Add trace comments mapping generated names to inferred names and original declaration lines. ___Default:___ true
+--- @field SaveReport boolean -- Embed a SaveReport ModuleScript and write a final JSON sidecar report. USSI.LastReport is always available. ___Default:___ true
+--- @field Resume boolean -- Persist successful source checkpoints and recover a fully staged interrupted output for this place before taking a new snapshot. Requires readfile/writefile/isfile. ___Default:___ true
+--- @field ResumeOnly boolean -- Recover a prepared output checkpoint without collecting a new snapshot; error if none is ready. ___Default:___ false
+--- @field TerrainRegions {Region3} | false -- Optional world-space regions for public-API voxel tables, including expanded terrain. Native/fragment capture still covers all available terrain. Table coverage is explicitly marked as requested regions. ___Default:___ false
+--- @field SaveTerrainData boolean -- Add TerrainData with a native snapshot, expanded terrain fragment archive when readable, and voxel tables from SmoothGrid v1 or explicit TerrainRegions. Captures terrain available to this process; streaming may limit clients. No map bounds are needed. Reports unavailable data in module metadata. ___Default:___ true
 --- @field ReadMe boolean -- Add a README script to the save. It contains save details (place ID, date, time, platform, executor, recovered scripts, warnings) and tips. ___Default:___ true
 --- @field Decompile boolean -- Turn the compiled script back into source code (decompile). This replaces the `Source` of each [LuaSourceContainer] with decompiled code. If this is off, `Source` says decompiling is disabled. ___Default:___ true
 --- @field SaveBytecode boolean -- If the executor supports `getscriptbytecode`, add the compiled script data (bytecode) to `Source` as a comment. You can decompile it later. This respects `DecompileIgnore`. ___Default:___ false
@@ -4839,7 +5359,7 @@ end
 --- @field AvoidFileOverwrite boolean -- If `FilePath` is not set, add (1), (2), ... to the file name instead of overwriting an existing file. ___Default:___ true
 --- @field AntiIdle boolean -- Stop Roblox from kicking you for being idle (not moving) for 20 minutes. ___Default:___ true
 --- @field CopyToClipboard boolean -- Copy the result to the clipboard (the copy/paste buffer) instead of writing a file. Your executor must support `setrbxclipboard`. Use this only for small saves. ___Default:___ false
---- @field Callback ((data: string, chunks: {string}) -> ()) | false -- Call this function with the result instead of writing a file. It receives the full text and a list of chunks. If `CopyToClipboard` is also on, the clipboard is used instead. ___Default:___ false
+--- @field Callback ((data: string, chunks: {string}, report: table) -> ()) | false -- Call this function with the result instead of writing a file. It receives the full text, a list of chunks, and the collection/structure report. If `CopyToClipboard` is also on, the clipboard is used instead. ___Default:___ false
 --- @field IgnoreProperties {string} -- A list of property names to skip on every object. For example: `{"Tags", "AttributesSerialize"}`. ___Default:___ {}
 --- @field IgnoreNotArchivable boolean -- Save objects even when their `Archivable` property is `false`. If this is off, the script skips those objects. ___Default:___ true
 --- @field SaveNotCreatable boolean -- Save classes that Roblox says are not creatable. The script replaces them with a class it can create, using `NotCreatableFixes` (usually `Folder`). This turns on automatically with `IsolatePlayers`, `IsolateLocalPlayer`, and `NilInstances` (when `getnilinstances` exists). ___Default:___ false
@@ -4970,6 +5490,13 @@ local function synsaveinstance(...)
 	-- end
 
 	local totalsize = 0
+    local report = SaveTools.report(game.PlaceId)
+    report.data.startedAtUTC = os.date("!%Y-%m-%dT%H:%M:%SZ")
+    USSI.LastReport = report.data
+    local function reportPath(instance)
+        local ok, path = pcall(function() return instance:GetFullName() end)
+        return ok and path or tostring(instance)
+    end
 
 	local StatusText
 
@@ -4987,6 +5514,11 @@ local function synsaveinstance(...)
 		SaveBytecode = false,
 		BytecodeTimeout = 3,
 		SourceCache = false,
+        AnnotateGuessedNames = true,
+        SaveReport = true,
+        Resume = true,
+        ResumeOnly = false,
+        TerrainRegions = false,
 		FormatSource = true,
 		GuessVariableNames = true,
 
@@ -5319,6 +5851,7 @@ local function synsaveinstance(...)
 		end
 
 		local text = 'Function "writefile" is NOT available\nUse the Option "Callback" instead for now (check docs)'
+        report.data.status, report.data.error = "initialization-failed", text
 
 		coreCall("SetCore", "SendNotification", {
 			Title = "SAVEINSTANCE ERROR",
@@ -5913,13 +6446,41 @@ local function synsaveinstance(...)
 
 	local decompileIgnoreMap = {}
 
+    report.data.capabilities = {decompiler=type(decompile)=="function", hiddenProperties=type(gethiddenproperty)=="function",
+        nilInstances=type(global_container.getnilinstances)=="function", readback=type(readfile)=="function", bytecode=type(getscriptbytecode)=="function"}
+    local encodeJSON = function(value) return service.HttpService:JSONEncode(value) end
+    local decodeJSON = function(value) return service.HttpService:JSONDecode(value) end
+    local checkpointFS = readfile and writefile and isfile and {
+        read = readfile, write = writefile, exists = isfile, append = OPTIONS.AlternativeWritefile and appendfile or nil, remove = delfile,
+    } or nil
+    if OPTIONS.Resume and checkpointFS then
+        local probe = USSI_FOLDER .. "CHECKPOINT_PROBE_" .. string.gsub(service.HttpService:GenerateGUID(false), "-", "")
+        local ok, failure = pcall(function()
+            checkpointFS.write(probe, "ussi checkpoint storage probe")
+            assert(checkpointFS.read(probe) == "ussi checkpoint storage probe", "Checkpoint storage readback mismatch")
+            assert(checkpointFS.exists(probe), "Checkpoint isfile capability is unreliable")
+        end)
+        if checkpointFS.remove then pcall(checkpointFS.remove, probe) else pcall(checkpointFS.write, probe, "") end
+        if not ok then report:Warn("Checkpoint storage unavailable: " .. tostring(failure)); checkpointFS = nil end
+    end
+    report.data.capabilities.checkpointStorage = checkpointFS ~= nil
+    local outputPointer = USSI_FOLDER .. "OUTPUT_RESUME_" .. game.PlaceId .. ".json"
+    local persistentSourceCache
+    if OPTIONS.Resume and not getscriptbytecode then report:Warn("Persistent source recovery requires getscriptbytecode; prepared output recovery is still available") end
+    if OPTIONS.Resume and checkpointFS then
+        local ok, cache = pcall(SaveTools.scriptCache, checkpointFS,
+            USSI_FOLDER .. "SOURCE_" .. game.PlaceId .. ".jsonl", encodeJSON, decodeJSON, base64encode,
+            function(message) report:Warn(message) end)
+        if ok then persistentSourceCache = cache else report:Warn("Source checkpoint unavailable: " .. tostring(cache)) end
+    end
+    local reservedSavePath, ownsCheckpoint = placename, false
 	local DecompileJobless = OPTIONS.DecompileJobless
 	local SourceCache = OPTIONS.SourceCache
 
 	if DecompileJobless then
 		OPTIONS.scriptcache = true
 	end
-	local ScriptCache = OPTIONS.scriptcache and getscriptbytecode
+	local ScriptCache = (OPTIONS.scriptcache or OPTIONS.Resume) and getscriptbytecode
 	local ldeccache = ScriptCache and USSI.ScriptCache
 
 	if ScriptCache and not ldeccache then
@@ -5944,7 +6505,8 @@ local function synsaveinstance(...)
 	end
 
 	if not OPTIONS.Decompile then
-		ldecompile = function()
+		ldecompile = function(script)
+            report:Count("decompilationDisabled", script, reportPath(script))
 			return "-- Decompiling is disabled"
 		end
 	elseif decompile then
@@ -5960,14 +6522,23 @@ local function synsaveinstance(...)
 
 				if s then
 					if not bytecode or bytecode == "" then
+                        report:Count("emptyScripts", script)
 						return "-- The Script is Empty"
 					end
 					cached = ldeccache[bytecode]
+                    if cached and string.find(cached, "^%-%-%[%[ Failed to decompile") then
+                        cached, ldeccache[bytecode] = nil, nil
+                    end
+                    if not cached and persistentSourceCache then
+                        cached = persistentSourceCache:Get(bytecode)
+                        if cached then report:Count("resumedSources", script) end
+                    end
 				else
 					bytecode = nil
 				end
 
 				if cached then
+                    report:Count("cachedSources", script)
 					if __DEBUG_MODE then
 						__DEBUG_MODE("Found in Cache", script:GetFullName())
 					end
@@ -5984,8 +6555,8 @@ local function synsaveinstance(...)
 			end
 
 			local ok, result = run_with_loading("Decompiling " .. script.Name, true, nil, decomp, script)
-			if not result then
-				ok, result = false, "Empty Output"
+			if type(result) ~= "string" or result == "" then
+				ok, result = false, "Empty or non-string decompiler output"
 			end
 
 			local output
@@ -5996,7 +6567,15 @@ local function synsaveinstance(...)
 				output = "--[[ Failed to decompile. Reason:\n" .. (result or "") .. "\n]]"
 			end
 
-			if ScriptCache and bytecode then -- TODO there might(?) be an edgecase where it manages to decompile (built-in) even though getscriptbytecode failed, and the output won't get cached
+			local syntaxValid = ok
+            if ok and loadstring then
+                local compiled, fn, failure = pcall(loadstring, output)
+                syntaxValid = compiled and fn ~= nil
+                if not syntaxValid then report:Count("scriptSyntaxErrors", script, reportPath(script) .. ": " .. tostring(failure or fn)) end
+            end
+            report:Count(ok and "decompiledSources" or "failedDecompiles", script, not ok and reportPath(script) .. ": " .. tostring(result) or nil)
+            if ok and syntaxValid and persistentSourceCache and bytecode then persistentSourceCache:Put(bytecode, output) end
+            if ok and syntaxValid and ScriptCache and bytecode then -- TODO there might(?) be an edgecase where it manages to decompile (built-in) even though getscriptbytecode failed, and the output won't get cached
 				ldeccache[bytecode] = output -- ? Should we cache even if it timed out?
 				if __DEBUG_MODE then
 					__DEBUG_MODE("Cached", script:GetFullName())
@@ -6006,7 +6585,8 @@ local function synsaveinstance(...)
 			return output
 		end
 	else
-		ldecompile = function()
+		ldecompile = function(script)
+            report:Count("unavailableDecompiler", script, reportPath(script))
 			return "-- Your Executor does NOT have a Decompiler"
 		end
 	end
@@ -6076,11 +6656,13 @@ local function synsaveinstance(...)
 	end
 	local function sourceFor(instance, ldIgnoring)
 		if ldIgnoring then
+            report:Count("ignoredSources", instance, reportPath(instance))
 			return "-- Ignored"
 		end
 		local userSource = SourceCache and SourceCache[instance] -- * SourceCache option: user-supplied source wins over decompiling
 		if userSource then
-			return formatScriptSource(userSource, true, instance, true)
+			report:Count("providedSources", instance)
+			return formatScriptSource(userSource, true, instance, true, OPTIONS.AnnotateGuessedNames)
 		end
 		local value
 		local linkedKey
@@ -6126,8 +6708,10 @@ local function synsaveinstance(...)
 		then
 			if recoveredSource then
 				value = recoveredSource
+                report:Count("recoveredSources", instance)
 				recoveredSource = nil -- Emitted as the executable source instead of a comment block
 			else
+				report:Count("unavailableServerSources", instance, reportPath(instance))
 				value = "-- [FilteringEnabled] Server Scripts are IMPOSSIBLE to save" -- TODO: Could be not just server scripts in the future
 			end
 		else
@@ -6163,7 +6747,7 @@ local function synsaveinstance(...)
 			.. value
 
 		-- Readability is mandatory; caller-supplied options cannot disable it.
-		return formatScriptSource(value, true, instance, true)
+		return formatScriptSource(value, true, instance, true, OPTIONS.AnnotateGuessedNames)
 	end
 
 	local function replaceClassName(instance, InstanceName, ClassName)
@@ -6439,6 +7023,20 @@ local function synsaveinstance(...)
 		return __BREAK
 	end
 
+    local rawReadProperty = readProperty
+    readProperty = function(instance, property)
+        local raw = rawReadProperty(instance, property)
+        if property.ValueType == "AssetContentMap" and raw ~= __BREAK then
+            local ok, normalized = pcall(AssetMaps.normalize, raw, decodeJSON, base64decode)
+            if not ok then
+                report:Warn("Unreadable expanded terrain property: " .. tostring(normalized))
+                return __BREAK
+            end
+            return normalized
+        end
+        return raw
+    end
+
 	local function GetInheritedProps(className)
 		local cached = inheritedProperties[className]
 		if cached then
@@ -6515,11 +7113,13 @@ local function synsaveinstance(...)
 
 			if not tagOverride then
 				if IgnoreNotArchivable and not instance.Archivable then
+                    report:Count("skippedNotArchivable", instance, reportPath(instance))
 					return
 				end
 
 				skipEntirely = IgnoreList[instance]
 				if skipEntirely then
+                    report:Count("skippedByIgnoreList", instance, reportPath(instance))
 					return
 				end
 
@@ -6527,6 +7127,7 @@ local function synsaveinstance(...)
 				if onIgnoredList == false then
 					skipEntirely = false -- keep this instance, skip its descendants
 				elseif onIgnoredList and (onIgnoredList == true or onIgnoredList[name]) then
+                    report:Count("skippedByIgnoreList", instance, reportPath(instance))
 					return
 				end
 
@@ -6534,6 +7135,7 @@ local function synsaveinstance(...)
 
 				if fix then
 					if not SaveNotCreatable then
+                        report:Count("skippedNotCreatable", instance, reportPath(instance))
 						return -- They won't show up in Studio anyway (Enable SaveNotCreatable if you wish to bypass this)
 					end
 					class, override = fix, replaceClassName(instance, name, class)
@@ -6568,12 +7170,15 @@ local function synsaveinstance(...)
 				-- normally, as are NotCreatableFixes instances -- those are real,
 				-- with real tags and attributes.
 				propsOnly = virtual ~= nil or (override and override.__Synthetic),
+                deferLast = override and override.__DeferLast,
 				virtual = virtual ~= nil,
 				-- Single source of truth for the tree: XML nests via children,
 				-- binary's PRNT reads this. The prune edits both together.
 				parent = parent,
 			}
 			entries[instance] = e
+            if virtual == "ModuleScript" then report:Count("generatedModules", instance)
+            elseif not virtual and isLuaSourceContainer(instance) then report:Count("savedScripts", instance) end
 
 			refs[instance] = ctx.instCount
 			ctx.instCount += 1
@@ -6584,6 +7189,8 @@ local function synsaveinstance(...)
 			elseif e.propClass ~= bucket then
 				bucket ..= "\0" .. e.propClass
 			end
+			if override and override.__ExportArtifact then bucket = bucket .. "\0exportArtifact" end
+            if e.deferLast then bucket = bucket .. "\0deferred" end
 			local list = classList[bucket]
 			if not list then
 				list = {}
@@ -6694,6 +7301,7 @@ local function synsaveinstance(...)
 				local raw = readProperty(objs[i], prop)
                 saveProgress:Step()
 				if raw == __BREAK then
+                    report:Count("unreadableProperties", nil, reportPath(objs[i]) .. "." .. prop.Name)
 					return nil, i
 				end
 				vals[i] = raw
@@ -6834,7 +7442,7 @@ local function synsaveinstance(...)
                         saveProgress:Step(entry.class .. "." .. propName)
 					end
 
-					local chunk = buildChunk("PROP", buf, not isSource and compress or nil) -- ! Assumes README is the only one that uses .Source, expect anything that does to be uncompressed
+					local chunk = buildChunk("PROP", buf, not (isSource and entry.deferLast) and compress or nil) -- ! Assumes README is the only one that uses .Source, expect anything that does to be uncompressed
 					propChunks[#propChunks + 1] = chunk
 					totalsize += chunk.len + (chunk.str and #chunk.str or chunk.tailLen or 0)
                     saveProgress:Refresh(false)
@@ -6843,6 +7451,7 @@ local function synsaveinstance(...)
 				for _, prop in GetInheritedProps(entry.propClass) do
 					local propName = prop.Name
 					if IgnoreProperties[propName] then
+                        report:Count("skippedPropertyValues", nil, class .. "." .. propName, #objs)
 						continue
 					end
 
@@ -6872,12 +7481,22 @@ local function synsaveinstance(...)
 
 					local vals, failedAt = readAll(objs, prop)
 					if not vals then
+                        report:Count("droppedPropertyChunks", nil, class .. "." .. propName .. " (" .. #objs .. " values)")
+                        report:Count("droppedPropertyValues", nil, class .. "." .. propName, #objs)
 						if __DEBUG_MODE then
 							__DEBUG_MODE("PROP dropped", class, propName, "n=" .. #objs, "failed at " .. failedAt)
 						end
 						continue
 					end
 
+                    if binaryType == "AssetContentMap" then
+                        local present = false
+                        for _, value in ipairs(vals) do present = present or AssetMaps.present(value) end
+                        if not present then
+                            report:Count("emptyExpandedMapsOmitted", nil, class .. "." .. propName, #objs)
+                            continue
+                        end
+                    end
 					if encoder and typeId then
 						if (SaveNotCreatableWillBeEnabled or HasAutoRemaps) and prop.Category == "Class" then
 							for i = 1, n do
@@ -6898,6 +7517,7 @@ local function synsaveinstance(...)
 						totalsize += chunk.len + (chunk.str and #chunk.str or chunk.tailLen or 0)
                     saveProgress:Refresh(false)
 					else
+						report:Count("unsupportedProperties", binaryType .. ":" .. propName, binaryType .. ":" .. propName)
 						warn("UNSUPPORTED BINARY TYPE (OPEN A GITHUB ISSUE): ", propName, binaryType)
 					end
 				end
@@ -7086,6 +7706,7 @@ local function synsaveinstance(...)
 						local PropertyName = Property.Name
 
 						if IgnoreProperties[PropertyName] then
+                            report:Count("skippedPropertyValues", nil, reportPath(instance) .. "." .. PropertyName)
 							continue
 						end
 
@@ -7095,10 +7716,15 @@ local function synsaveinstance(...)
 						local raw
 
 						raw = readProperty(instance, Property)
+                        if raw == __BREAK then report:Count("unreadableProperties", nil, reportPath(instance) .. "." .. PropertyName) end
                         saveProgress:Step(instance.ClassName .. "." .. PropertyName)
 						if raw == __BREAK then
 							continue
 						end
+                        if ValueType == "AssetContentMap" and not AssetMaps.present(raw) then
+                            report:Count("emptyExpandedMapsOmitted", nil, reportPath(instance) .. "." .. PropertyName)
+                            continue
+                        end
 
 						if
 							default_instance
@@ -7163,6 +7789,7 @@ local function synsaveinstance(...)
 							savebuffer[savebuffer_size] = ReturnProperty(tag, PropertyName, value)
 							savebuffer_size += 1
 						else
+							report:Count("unsupportedProperties", ValueType .. ":" .. PropertyName, ValueType .. ":" .. PropertyName)
 							warn("UNSUPPORTED XML TYPE (OPEN A GITHUB ISSUE): ", PropertyName, ValueType)
 						end
 					end
@@ -7220,6 +7847,41 @@ local function synsaveinstance(...)
 	end
 
 	local function save_game()
+        report.data.status, report.data.path = "collecting", placename
+        if not global_container.getnilinstances then report:Warn("NilInstances is enabled but the executor has no getnilinstances API") end
+        if OPTIONS.Resume then
+            if USSI.ReliabilityBusy then
+                if OPTIONS.ResumeOnly then error("Another save owns the output checkpoint") end
+                report:Warn("Another save owns the checkpoint; this save uses non-resumable output")
+                if persistentSourceCache then persistentSourceCache.disabled = true end
+            elseif checkpointFS and not (CopyToClipboard or Callback) then
+                USSI.ReliabilityBusy, ownsCheckpoint = true, true
+                local loaded, journal = pcall(SaveTools.loadJournal, checkpointFS, outputPointer, decodeJSON, game.PlaceId)
+                if not loaded then report:Warn("Ignoring invalid checkpoint: " .. tostring(journal)); journal = nil end
+                if journal and (journal.status == "ready" or journal.status == "writing")
+                    and (game.PlaceId ~= 0 or OPTIONS.ResumeOnly or OPTIONS.FilePath)
+                    and (SaveInstanceOptions_valid.Binary == nil or journal.binary == OPTIONS.Binary)
+                    and (not OPTIONS.FilePath or journal.path == placename) then
+                    assert(journal.path == reservedSavePath or not USSI.SavedFiles[journal.path], "Resume destination is already saving")
+                    placename = journal.path
+                    USSI.SavedFiles[placename] = true
+                    if journal.report then report.data = journal.report end
+                    USSI.LastReport = report.data
+                    report.data.status, report.data.resumedOutput = "resuming", true
+                    report.data.resumedAtUTC = os.date("!%Y-%m-%dT%H:%M:%SZ")
+                    local validation, reused = SaveTools.resumeOutput(checkpointFS, USSI_FOLDER, outputPointer, encodeJSON, journal, yieldIfDue,
+                        function(phase, detail) saveProgress:SetPhase(phase, detail, false) end)
+                    totalsize = validation.bytes
+                    report.data.validation, report.data.reusedOutputSegments = validation, reused
+                    SaveTools.cleanJournal(checkpointFS, USSI_FOLDER, outputPointer, journal)
+                    return
+                end
+                if OPTIONS.ResumeOnly then error("No complete output checkpoint is ready for this place/path") end
+            else
+                report:Warn("Durable resume requires readfile/writefile/isfile and file output")
+                if OPTIONS.ResumeOnly then error("ResumeOnly cannot run without checkpoint file APIs") end
+            end
+        elseif OPTIONS.ResumeOnly then error("ResumeOnly requires Resume=true") end
 		SaveNotCreatable = SaveNotCreatable
 			or IsolateLocalPlayer
 			or IsolatePlayers
@@ -7238,15 +7900,38 @@ local function synsaveinstance(...)
                     assert(gethiddenproperty, "Executor cannot read hidden terrain voxel data")
                     return gethiddenproperty(instance, property)
                 end
-                local source, chunks, snapshot, issue, snapshotRaw = buildTerrainExport(terrain, readTerrainBytes, yieldIfDue, function(copy)
+                local source, chunks, snapshot, issue, snapshotRaw, expandedArchive, snapshotMap, worldMap, terrainMetadata = buildTerrainExport(terrain, readTerrainBytes, yieldIfDue, function(copy)
                     temporaryTerrainSnapshots[#temporaryTerrainSnapshots + 1] = copy
                 end, function(phase, detail)
                     saveProgress:SetPhase(phase, detail, false)
-                end)
+                end, {
+                    regions = OPTIONS.TerrainRegions,
+                    normalizeMap = function(raw) return AssetMaps.normalize(raw, decodeJSON, base64decode) end,
+                    base64Encode = base64encode,
+                })
+                report.data.terrain = terrainMetadata
+                local function pinMap(instance, map)
+                    if not AssetMaps.present(map) then return end
+                    local override = InstancesOverrides[instance] or {}
+                    override.Properties = override.Properties or {}
+                    override.Properties.VoxelGridAssetContentMap = map
+                    InstancesOverrides[instance] = override
+                    local class = ClassList[instance.ClassName]
+                    if class then
+                        local found = false
+                        for _, property in ipairs(class.Properties) do if property.Name == "VoxelGridAssetContentMap" then found = true end end
+                        if not found then
+                            table.insert(class.Properties, {Name="VoxelGridAssetContentMap",ValueType="AssetContentMap",Category="DataType",Special=true,CanRead=true})
+                            inheritedProperties[instance.ClassName] = nil
+                        end
+                    end
+                end
+                pinMap(terrain, worldMap)
                 local children = {}
                 if snapshot then
-                    InstancesOverrides[snapshot] = { __ClassName = "TerrainRegion", Properties = { Name = "NativeTerrain", SmoothGrid = snapshotRaw } }
+                    InstancesOverrides[snapshot] = { __ClassName = "TerrainRegion", __ExportArtifact = true, Properties = { Name = "NativeTerrain", SmoothGrid = snapshotRaw } }
                     children[#children + 1] = snapshot
+                    pinMap(snapshot, snapshotMap)
                 end
                 for number, chunkSource in ipairs(chunks) do
                     local node = {}
@@ -7256,9 +7941,21 @@ local function synsaveinstance(...)
                     }
                     children[#children + 1] = node
                 end
+                if expandedArchive then
+                    local function makeModule(descriptor)
+                        local node, nested = {}, {}
+                        for _, child in ipairs(descriptor.children) do nested[#nested + 1] = makeModule(child) end
+                        InstancesOverrides[node] = {
+                            __ClassName="ModuleScript", __Virtual="ModuleScript", __Children=nested,
+                            Properties={Name=descriptor.name, Source=descriptor.source},
+                        }
+                        return node
+                    end
+                    children[#children + 1] = makeModule(expandedArchive)
+                end
                 register_extra("TerrainData", children, false, "ModuleScript", source)
                 saveProgress:SetPhase("TerrainData ready", tostring(#chunks) .. " voxel blocks" .. (issue and " (see Output for details)" or ""), true)
-                if issue then warn("UniversalSynSaveInstance terrain export: " .. issue) end
+                if issue then report:Warn(issue); warn("UniversalSynSaveInstance terrain export: " .. issue) end
             end
         end
 
@@ -7328,6 +8025,7 @@ local function synsaveinstance(...)
 				end
 			end
 			register_extra("Nil Instances", nil_instances)
+            report.data.counts.nilInstances = #nil_instances
 		end
 
 		local ELAPSED_PLACEHOLDER = "@@ELAPSED" .. string.gsub(service.HttpService:GenerateGUID(false), "-", "") .. "@@"
@@ -7511,6 +8209,17 @@ local function synsaveinstance(...)
 			end)
 		end
 
+        if OPTIONS.SaveReport then
+            local reportExtra = register_extra("SaveReport", nil, nil, "ModuleScript", function()
+                local json = encodeJSON(report.data)
+                local equals = "=="
+                while string.find(json, "]" .. equals .. "]", 1, true) do equals = equals .. "=" end
+                return "-- Collection report. Final validation is in the .report.json sidecar and USSI.LastReport.\nreturn game:GetService('HttpService'):JSONDecode(["
+                    .. equals .. "[" .. json .. "]" .. equals .. "])"
+            end)
+            InstancesOverrides[reportExtra.roots[1]].__DeferLast = true
+        end
+
 		-- One collect over the main roots plus every extra's roots.
 		local allRoots = table.clone(ToSaveList)
 		for _, extra in pendingExtras do
@@ -7521,6 +8230,8 @@ local function synsaveinstance(...)
 
 		saveProgress:SetPhase("Collecting instances", "", true)
 		local ctx = collect(allRoots)
+        report.data.counts.savedInstances = ctx.instCount
+        report.data.status = "serializing"
 
 		-- collect filtered and deduped; recover each extra's surviving roots.
 		for _, extra in pendingExtras do
@@ -7591,10 +8302,24 @@ local function synsaveinstance(...)
 			stampElapsed(chunks, os.clock() - elapse_t)
 		end
 
+        saveProgress:SetPhase("Validating output", "framing and checksums", true)
+        report.data.validation = SaveTools.validateOutput(chunks, OPTIONS.Binary, yieldIfDue)
+        report.data.status = "delivering"
+        if ownsCheckpoint then
+            local journal = SaveTools.stageOutput(checkpointFS, USSI_FOLDER, outputPointer, encodeJSON, chunks, {
+                placeId = game.PlaceId, id = string.gsub(service.HttpService:GenerateGUID(false), "-", ""), path = placename,
+                binary = OPTIONS.Binary, report = report.data, validation = report.data.validation, yieldIfDue = yieldIfDue,
+                progress = function(phase, detail) saveProgress:SetPhase(phase, detail, false) end,
+            })
+            report.data.validation = SaveTools.resumeOutput(checkpointFS, USSI_FOLDER, outputPointer, encodeJSON, journal, yieldIfDue,
+                function(phase, detail) saveProgress:SetPhase(phase, detail, false) end)
+            SaveTools.cleanJournal(checkpointFS, USSI_FOLDER, outputPointer, journal)
+            return
+        end
 		if CopyToClipboard then
 			setrbxclipboard(table.concat(chunks))
 		elseif Callback then
-			Callback(table.concat(chunks), chunks)
+			Callback(table.concat(chunks), chunks, report.data)
 		elseif OPTIONS.AlternativeWritefile and appendfile then
 			-- Batch chunks into ~4MB appends: sizes come from #chunk, so nothing
 			-- is joined until a batch actually flushes. A whole-file concat would
@@ -7652,6 +8377,12 @@ local function synsaveinstance(...)
 				table.concat(chunks)
 			)
 		end
+        if not (CopyToClipboard or Callback) and readfile then
+            local raw = readfile(placename)
+            assert(#raw == report.data.validation.bytes and SaveTools.checksum(raw, yieldIfDue) == report.data.validation.checksum,
+                "Saved file readback does not match the validated output")
+            report.data.validation.readback = "verified"
+        else report.data.validation.readback = (CopyToClipboard or Callback) and "external destination unverified" or "readfile unavailable" end
 	end
 
 	local Connections = {}
@@ -7659,6 +8390,9 @@ local function synsaveinstance(...)
 		table.insert(Connections, event:Connect(func))
 	end
 	local function Cleanup(aborted)
+        if aborted then report.data.status, report.data.error, report.data.path = "initialization-failed", "Initialization aborted; see the console error", placename end
+        if ownsCheckpoint then USSI.ReliabilityBusy = nil end
+        USSI.SavedFiles[reservedSavePath] = nil
         for _, snapshot in ipairs(temporaryTerrainSnapshots) do pcall(snapshot.Destroy, snapshot) end
         table.clear(temporaryTerrainSnapshots)
 		for _, connection in Connections do
@@ -8346,12 +9080,29 @@ local function synsaveinstance(...)
 
 	Cleanup()
 
-	if ok and not (CopyToClipboard or Callback) and isfile and not isfile(placename) then
+	if ok and report.data.validation.readback ~= "verified" and not (CopyToClipboard or Callback) and isfile and not isfile(placename) then
 		ok = false
 		err = "saveinstance: the output file was not created: " .. placename
 	end
 
 	elapse_t = os.clock() - elapse_t
+    report.data.elapsedSeconds, report.data.path = elapse_t, placename
+    report.data.completedAtUTC = os.date("!%Y-%m-%dT%H:%M:%SZ")
+    local omissions = 0
+    for _, category in ipairs({"unreadableProperties", "unsupportedProperties", "failedDecompiles", "unavailableDecompiler", "unavailableServerSources", "scriptSyntaxErrors"}) do
+        omissions = omissions + (report.data.counts[category] or 0)
+    end
+    report.data.captureStatus = omissions > 0 and "omissions reported" or "no omissions detected"
+    local hasWarnings = omissions > 0 or (report.data.counts.warnings or 0) > 0
+    report.data.status = ok and (report.data.validation.readback == "verified" and (hasWarnings and "verified-with-warnings" or "verified") or "written-unverified") or "failed"
+    if not ok then report.data.error = tostring(err) end
+    USSI.LastReport = report.data
+    if OPTIONS.SaveReport and writefile and placename and not (CopyToClipboard or Callback) then
+        local saved, failure = pcall(function() writefile(placename .. ".report.json", encodeJSON(report.data)) end)
+        if not saved then report:Warn("Report sidecar write failed: " .. tostring(failure)) end
+    end
+    print("UniversalSynSaveInstance: " .. report.data.status .. "; " .. (report.data.counts.savedInstances or 0)
+        .. " instances; " .. (report.data.counts.failedDecompiles or 0) .. " failed decompiles; " .. (report.data.counts.warnings or 0) .. " warnings. Report: USSI.LastReport")
 	local Log10 = math.log10(elapse_t)
 	local ExtraTime = 10
 
@@ -8362,7 +9113,7 @@ local function synsaveinstance(...)
 	if StatusText then
 		task.spawn(function()
 			if ok then
-				StatusText.Text = string.format("Saved! Time %.3f seconds; Size %s", elapse_t, get_size_format())
+				StatusText.Text = string.format(report.data.validation.readback == "verified" and "Verified file (see report). Time %.3f seconds; Size %s" or "Written (readback unverified). Time %.3f seconds; Size %s", elapse_t, get_size_format())
 				StatusText.TextColor3 = Color3.new(0, 1)
 				task.wait(Log10 * 2 + ExtraTime)
 			else

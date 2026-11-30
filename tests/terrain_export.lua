@@ -2,7 +2,9 @@
 local file = assert(io.open("saveinstance.luau", "rb"))
 local implementation = file:read("*a")
 file:close()
-local helper = assert(implementation:match("%-%- BEGIN TERRAIN EXPORT(.-)%-%- END TERRAIN EXPORT"))
+local helper = assert(implementation:match("%-%- BEGIN SAVE TOOLS(.-)%-%- END SAVE TOOLS"))
+	.. assert(implementation:match("%-%- BEGIN ASSET CONTENT MAP(.-)%-%- END ASSET CONTENT MAP"))
+	.. assert(implementation:match("%-%- BEGIN TERRAIN EXPORT(.-)%-%- END TERRAIN EXPORT"))
 local checks = 0
 local function equal(actual, expected)
 	checks = checks + 1
@@ -15,6 +17,12 @@ local function vec(x, y, z)
 end
 vector.__add = function(a, b)
 	return vec(a.X + b.X, a.Y + b.Y, a.Z + b.Z)
+end
+vector.__sub = function(a, b)
+	return vec(a.X - b.X, a.Y - b.Y, a.Z - b.Z)
+end
+vector.__div = function(a, b)
+	return vec(a.X / b, a.Y / b, a.Z / b)
 end
 vector.__mul = function(a, b)
 	return vec(a.X * b, a.Y * b, a.Z * b)
@@ -254,8 +262,70 @@ local expandedSource, expandedChunks, _, expandedIssue = build(terrain, function
 	return raw
 end, yieldIfDue, function() end)
 equal(#expandedChunks, 0)
-equal(expandedIssue:find("Expanded terrain asset maps", 1, true) ~= nil, true)
-equal(expandedSource:find("nativeSnapshotVerified = false", 1, true) ~= nil, true)
+equal(expandedIssue:find("Expanded terrain preserved as native fragments", 1, true) ~= nil, true)
+equal(expandedSource:find("nativeSnapshotVerified = true", 1, true) ~= nil, true)
+
+-- Public ReadVoxelChannels works independently of opaque expanded storage.
+-- Explicit region coverage is reported, never presented as whole-world coverage.
+terrain.ReadVoxelChannels = previousRead
+reads = 0
+local requested = {
+	ExpandToGrid = function(_, resolution)
+		equal(resolution, 4)
+		return { CFrame = { Position = vec(-12, 12, -4) }, Size = vec(8, 8, 8) }
+	end,
+}
+local expandedMap = { entries = { { key = "L3;0,0,0;N4", data = "VXFG\0\255" } } }
+local regionSource, regionChunks, _, regionIssue, _, archive, nativeMap, worldMap, metadata = build(
+	terrain,
+	function(_, property)
+		return property == "VoxelGridAssetContentMap" and expandedMap or raw
+	end,
+	yieldIfDue,
+	function() end,
+	nil,
+	{
+		regions = { requested },
+		base64Encode = function(value)
+			return value
+		end,
+	}
+)
+equal(regionIssue, nil)
+equal(#regionChunks, 1)
+equal(metadata.chunkDataComplete, true)
+equal(metadata.coverage, "requested world-space regions")
+equal(metadata.expandedDataPreserved, true)
+equal(metadata.fragmentCount, 1)
+equal(metadata.nativeSnapshotVerified, true)
+equal(archive.name, "ExpandedData")
+equal(nativeMap.entries[1].data, "VXFG\0\255")
+equal(worldMap.entries[1].key, "L3;0,0,0;N4")
+local explicitChunk = assert(load(regionChunks[1], "region-chunk", "t", env))()
+equal(explicitChunk.voxels.min.X, -4)
+equal(explicitChunk.voxels.min.Y, 2)
+equal(reads, 1)
+local _, _, _, _, _, bundleArchive, _, bundleMap, bundleMetadata = build(
+	terrain,
+	function(_, property)
+		if property == "VoxelGridAssetContentMap" then
+			return { bundleAssetId = "42" }
+		end
+		return string.char(1, 5)
+	end,
+	yieldIfDue,
+	function() end,
+	nil,
+	{
+		base64Encode = function(value)
+			return value
+		end,
+	}
+)
+equal(bundleMetadata.expandedReferenceOnly, true)
+equal(bundleMetadata.nativeSnapshotVerified, false)
+equal(bundleMap.bundleAssetId, "42")
+equal(#bundleArchive.children, 0)
 
 -- Optional independent SmoothGrid payload extracted from Rojo's
 -- test-projects/terrain/Terrain.rbxmx (fixture not redistributed here).
