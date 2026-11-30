@@ -483,4 +483,9 @@ fixture("if ready then\nlocal text=`hello {name}`;print(text)\nend",
     "if ready then\n\tlocal text = `hello {name}`;\n\tprint(text)\nend")
 fixture("local text=`line one\n  keep literal indentation\nlast`;print(text)",
     "local text = `line one\n  keep literal indentation\nlast`;\nprint(text)")
+renameFixture("local v7={type='Call'}; if type(v7)=='table' then return v7.type end", "local data={type='Call'}; if type(data)=='table' then return data.type end")
+renameFixture("local v7=obj.type; return v7", "local value=obj.type; return value")
+renameFixture("local v7={export=3}; return v7.export", "local data={export=3}; return data.export")
+renameFixture("for _,v in pairs(items) do local u7=v; print(u7) end", "for _,v in pairs(items) do local item=v; print(item) end")
+renameFixture("local u3={continue=function() return 3 end}; return u3.continue()", "local data={continue=function() return 3 end}; return data.continue()")
 print(("Passed %d source formatter and name guessing checks"):format(checks))

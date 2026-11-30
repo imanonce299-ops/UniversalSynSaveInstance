@@ -375,3 +375,17 @@ Unexpected formatter errors include the actual reason and retain processed sourc
 ```powershell
 python tests/formatter_resilience.py <path-to-luau.exe>
 ```
+
+Decompiler callback annotations such as `callback: function` and
+`callback: function?` are normalized to valid variadic callback types before
+renaming/layout. Literal text and raw source caches are preserved. Contextual
+identifiers such as `type` and `continue` work as built-in calls or field names.
+Weak aliases named `u`, `v`, or `p` do not become inferred bases that create
+another generated name such as `v2`.
+
+A read-only Studio check against a 349-script exported place processed and
+compiled every result with zero formatter warnings and no second-pass changes.
+It detected no remaining generated local/first-parameter declarations. The
+check did not execute the exported scripts or change/save the place; it validates
+formatting and syntax, not gameplay behavior. Private script contents were not
+added to this repository.

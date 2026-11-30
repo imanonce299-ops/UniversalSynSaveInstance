@@ -164,7 +164,8 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName, lay
 		local raw = string.sub(source, token.start, token.finish)
 		if string.sub(raw, 1, 2) ~= "--" then
 			token.raw = raw
-			token.identifier = string.match(raw, "^[%a_][%w_]*$") ~= nil and not keywords[raw]
+			token.identifier = string.match(raw, "^[%a_][%w_]*$") ~= nil
+				and (not keywords[raw] or raw == "type" or raw == "export" or raw == "continue")
 
 			table.insert(tokens, token)
 		end
@@ -187,6 +188,10 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName, lay
 			hint = camel(hint)
 			if
 				hint
+				and hint ~= "u"
+				and hint ~= "v"
+				and hint ~= "p"
+				and hint ~= "_"
 				and not keywords[hint]
 				and not string.match(hint, "^[uvp]%d+$")
 				and not string.match(hint, "^[%a_][%w_]*_ret%d*$")
@@ -283,6 +288,10 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName, lay
 			end
 		end
 		parseType = function()
+			if accept("...") then
+				parseType()
+				return
+			end
 			if accept("{") then
 				while text() ~= "}" do
 					if accept("[") then
@@ -571,6 +580,8 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName, lay
 					partyGui = "partySlot",
 					pouchCache = "pouchItems",
 					currentPouchItemButtons = "itemButton",
+					_callbacks = "callback",
+					callbacks = "callback",
 					itemForButton = "item",
 					pouchButtons = "pouchButton",
 				}
@@ -598,6 +609,7 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName, lay
 					if generated(class.name) then
 						evidence(class, moduleName or "controller", 4)
 					end
+					evidence(args[1] and args[1].binding, "instance", 2)
 					hint = "instance"
 				end
 				value = { hint = hint, called = true, fallback = "result" }
@@ -1046,7 +1058,7 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName, lay
 end
 
 -- Preserve token spelling and literal contents while improving whitespace.
-local function formatLuauSource(source, reflowed, guessNames, annotate, moduleName, cleanComments)
+local function formatLuauSource(source, reflowed, guessNames, annotate, moduleName, cleanComments, normalizeTypes)
 	local lines, tokens, protected, lexemes = {}, {}, {}, {}
 	local line, position, length = 1, 1, #source
 	local function consume(finish, literal, token)
@@ -1315,6 +1327,22 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 			table.insert(tokens[line], token)
 			consume(position + #token - 1, false, token)
 		end
+	end
+
+	if normalizeTypes then
+		local parts, start, previous = {}, 1, nil
+		for _, token in ipairs(lexemes) do
+			if token.text ~= "comment" then
+				if token.text == "function" and previous == ":" then
+					parts[#parts + 1] = string.sub(source, start, token.start - 1)
+					parts[#parts + 1] = "((...any) -> ...any)"
+					start = token.finish + 1
+				end
+				previous = token.text
+			end
+		end
+		parts[#parts + 1] = string.sub(source, start)
+		return table.concat(parts)
 	end
 
 	if cleanComments then
@@ -1655,6 +1683,10 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 end
 
 local function formatScriptSource(source, formatter, instance, guessNames, annotate)
+	local normalized, typed = pcall(formatLuauSource, source, false, false, false, nil, false, true)
+	if normalized then
+		source = typed
+	end
 	if guessNames then
 		local moduleName
 		if instance then
