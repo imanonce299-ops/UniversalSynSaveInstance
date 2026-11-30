@@ -219,7 +219,7 @@ renameFixture(
 	"local health = obj.Health; local health2 = obj.Health; return health, health2"
 )
 renameFixture("local u11: number = obj.Health; return u11", "local health: number = obj.Health; return health")
-renameFixture("local u11 = obj.Health; return `value {u11}`", "local u11 = obj.Health; return `value {u11}`")
+renameFixture("local u11 = obj.Health; return `value {u11}`", "local health = obj.Health; return `value {health}`")
 renameFixture(
 	"local u11 = if ready then obj.Health else obj.Speed; return u11",
     "local value = if ready then obj.Health else obj.Speed; return value"
@@ -364,7 +364,7 @@ return function(u1) -- Line: 22
 end]]
 local readable = apply(screenshot, true, {Name = "BoardFocusView"}, true)
 for _, expected in ipairs({"return function(_p)", "local boardFocusView = {}", "function boardFocusView.new(options: table)",
-    "_p.InputManager.createContext", "local instance = setmetatable", "function boardFocusView.Open(instance2)", "instance2._open"}) do
+    "_p.InputManager.createContext", "local instance = setmetatable", "function boardFocusView.Open(controller)", "controller._open"}) do
     equal(readable:find(expected, 1, true) ~= nil, true)
 end
 for _, unwanted in ipairs({"Decompiled header", "Line:", "upvalues:", "USSI inference:"}) do
@@ -459,4 +459,23 @@ renameFixture("return function(u1) local v7 = if u1.Ready then u1.Value elseif u
     "return function(_p) local value = if _p.Ready then _p.Value elseif _p.Other then 2 else 3; return value end")
 renameFixture("local function v7(p2: number): number return p2 end; return v7(3)",
     "local function callback(argument: number): number return argument end; return callback(3)")
+-- Descriptive inference continues through templates instead of falling back for the module.
+renameFixture("local v7=obj.Health; return `value {v7}`", "local health=obj.Health; return `value {health}`")
+renameFixture("local v7=Create('Frame')({Name='BagMenu'}); return v7", "local bagMenu=Create('Frame')({Name='BagMenu'}); return bagMenu")
+renameFixture("local v7=context.RoundedFrame:new({}); local t={}; t.hpbar=v7; return v7", "local hpbar=context.RoundedFrame:new({}); local t={}; t.hpbar=hpbar; return hpbar")
+renameFixture("local v7=Create('ImageLabel')({}); local t={}; t.selectionGui=v7; return v7", "local selectionGui=Create('ImageLabel')({}); local t={}; t.selectionGui=selectionGui; return selectionGui")
+renameFixture("local v7=partyData[index]; return v7", "local partyMember=partyData[index]; return partyMember")
+renameFixture("local Color3_fromRGB_ret=Color3.fromRGB(236,204,39); return Color3_fromRGB_ret", "local yellowColor=Color3.fromRGB(236,204,39); return yellowColor")
+renameFixture("local v7=context.Network:get('PDS ', 'getParty'); return v7", "local partyResponse=context.Network:get('PDS ', 'getParty'); return partyResponse")
+local siblings=guess("local function a(p7) return p7.Value end; local function b(p8) return p8.Value end; return a,b")
+equal(siblings,"local function a(argument) return argument.Value end; local function b(argument) return argument.Value end; return a,b")
+local left,right=assert(load(siblings))()
+equal(left({Value=3}),3); equal(right({Value=4}),4)
+local lexical="local v7=1; local function f() local v8=2; return v7,v8 end; return f()"
+local expectedA,expectedB=assert(load(lexical))()
+local actualA,actualB=assert(load(guess(lexical)))()
+equal(actualA,expectedA); equal(actualB,expectedB)
+renameFixture("local Color3_fromRGB_ret=Color3.fromRGB(236,204,39); local v7=Color3_fromRGB_ret; return v7",
+    "local yellowColor=Color3.fromRGB(236,204,39); local yellowColor2=yellowColor; return yellowColor2")
+renameFixture("local v7; local v8=v7; return v8", "local value; local value2=value; return value2")
 print(("Passed %d source formatter and name guessing checks"):format(checks))

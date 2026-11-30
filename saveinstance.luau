@@ -40,7 +40,7 @@ end
 local function renameFactoryContext(source, lexemes)
 	local tokens, occupied = {}, {}
 	for _, token in ipairs(lexemes) do
-		if token.text ~= "comment" and token.text ~= "template" then
+		if token.text ~= "comment" and not string.match(token.text, "^template") then
 			local raw = string.sub(source, token.start, token.finish)
 			tokens[#tokens + 1] = { raw = raw, start = token.start, finish = token.finish }
 			if string.match(raw, "^[%a_][%w_]*$") then
@@ -182,16 +182,21 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 		end
 		return name
 	end
-	local function evidence(binding, hint)
+	local function evidence(binding, hint, weight)
 		if binding and hint then
 			hint = camel(hint)
-			if hint and not keywords[hint] and not string.match(hint, "^[uvp]%d+$") then
-				binding.hints[hint] = true
+			if
+				hint
+				and not keywords[hint]
+				and not string.match(hint, "^[uvp]%d+$")
+				and not string.match(hint, "^[%a_][%w_]*_ret%d*$")
+			then
+				binding.hints[hint] = math.max(binding.hints[hint] or 0, weight or 1)
 			end
 		end
 	end
 	local function generated(name)
-		return string.match(name, "^[uvp]%d+$") ~= nil
+		return string.match(name, "^[uvp]%d+$") ~= nil or string.match(name, "^[%a_][%w_]*_ret%d*$") ~= nil
 	end
 	-- Only declarations are renamed; exported field/method names remain API keys.
 	local metadata = {}
@@ -238,7 +243,7 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 	end
 	local function declare(token)
 		occupied[token.raw] = true
-		local binding = { name = token.raw, refs = { token }, hints = {}, members = {} }
+		local binding = { name = token.raw, refs = { token }, hints = {}, members = {}, scope = scope }
 		scope.names[token.raw] = binding
 		table.insert(bindings, binding)
 		return binding
@@ -362,6 +367,67 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 	local function callHint(callee, arguments)
 		local method = callee.hint
 		local value = arguments[1] and arguments[1].stringValue
+		if arguments[1] and arguments[1].objectName then
+			return arguments[1].objectName
+		end
+		if method == "Create" and value then
+			return value
+		end
+		if method == "require" then
+			return arguments[1] and arguments[1].hint
+		end
+		if method == "createItemIcon" or method == "createMonsterIcon" then
+			evidence(arguments[1] and arguments[1].binding, "iconId", 3)
+		end
+		if callee.owner == "Color3" and (method == "new" or method == "fromRGB" or method == "fromHSV") then
+			if method == "fromRGB" then
+				local r, g, b =
+					arguments[1] and arguments[1].numericValue,
+					arguments[2] and arguments[2].numericValue,
+					arguments[3] and arguments[3].numericValue
+				if r and g and b then
+					local high, low = math.max(r, g, b), math.min(r, g, b)
+					if high - low < 25 then
+						return high < 50 and "blackColor" or low > 220 and "whiteColor" or "grayColor"
+					end
+					if r >= g and r >= b then
+						return g > r * 0.7 and b < r * 0.6 and "yellowColor"
+							or b > r * 0.7 and "pinkColor"
+							or "redColor"
+					end
+					if g >= r and g >= b then
+						return b > g * 0.7 and "cyanColor" or "greenColor"
+					end
+					return r > b * 0.4 and (b < 150 and "darkPurpleColor" or "purpleColor") or "blueColor"
+				end
+			end
+			return "color"
+		end
+		if method == "new" and callee.owner and callee.owner ~= "Instance" then
+			return callee.owner
+		end
+		if method == "get" or method == "invoke" or method == "InvokeServer" then
+			local action = arguments[2] and arguments[2].stringValue or value
+			if action then
+				local subject = string.match(action, "^[Gg]et(.+)$")
+				return subject and camel(subject) .. "Response" or camel(action) .. "Result"
+			end
+		end
+		if method == "round" then
+			return "roundedValue"
+		end
+		if method == "abs" then
+			return "absoluteValue"
+		end
+		if method == "clock" then
+			return "timestamp"
+		end
+		if method == "remove" and callee.owner == "table" then
+			return "removedItem"
+		end
+		if callee.called then
+			return method
+		end
 		if
 			method == "GetService"
 			or method == "FindFirstChild"
@@ -403,7 +469,18 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 	local function primary()
 		local value, token = {}, peek()
 		assert(token, "Missing expression")
-		if accept("if") then
+		if token.text == "template" then
+			take()
+			while peek() and peek().text == "templateExpressionStart" do
+				take()
+				expression()
+				assert(peek() and peek().text == "templateExpressionEnd", "Unclosed interpolation")
+				take()
+			end
+			assert(peek() and peek().text == "templateEnd", "Unclosed template")
+			take()
+			value.fallback = "text"
+		elseif accept("if") then
 			expression()
 			take("then")
 			local branch = expression()
@@ -435,7 +512,23 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 			value = tableBody()
 		elseif token.identifier then
 			take()
-			value = { binding = reference(token), hint = token.raw }
+			local binding = reference(token)
+			local hint = token.raw
+			if generated(hint) then
+				local best, count = 0, 0
+				hint = nil
+				for name, weight in pairs(binding and binding.hints or {}) do
+					if weight > best then
+						hint, best, count = name, weight, 1
+					elseif weight == best then
+						count = count + 1
+					end
+				end
+				if count ~= 1 then
+					hint = nil
+				end
+			end
+			value = { binding = binding, hint = hint, fallback = binding and binding.fallback }
 		elseif
 			text() == "nil"
 			or text() == "true"
@@ -453,6 +546,7 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 				value.fallback = "flag"
 			elseif string.match(token.raw, "^%d") or string.match(token.raw, "^%.%d") then
 				value.fallback = "numberValue"
+				value.numericValue = tonumber(token.raw)
 			elseif token.raw ~= "nil" and token.raw ~= "..." then
 				value.fallback = "text"
 			end
@@ -465,15 +559,25 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 				if value.binding then
 					value.binding.members[member] = true
 				end
-				value = { hint = member }
+				value = { hint = member, owner = value.hint }
 			elseif accept("[") then
 				local key = expression()
 				take("]")
-				value = { hint = key.stringValue }
+				local collections = {
+					partyData = "partyMember",
+					partyGui = "partySlot",
+					pouchCache = "pouchItems",
+					currentPouchItemButtons = "itemButton",
+					itemForButton = "item",
+					pouchButtons = "pouchButton",
+				}
+				value =
+					{ hint = key.stringValue or collections[value.hint] or value.hint and camel(value.hint) .. "Entry" }
 			elseif accept(":") then
 				local method = identifier().raw
 				local args = arguments()
-				value = { hint = callHint({ hint = method }, args), called = true, fallback = "result" }
+				value =
+					{ hint = callHint({ hint = method, owner = value.hint }, args), called = true, fallback = "result" }
 			elseif
 				text() == "("
 				or text() == "{"
@@ -489,7 +593,7 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 				if value.hint == "setmetatable" and args[2] and args[2].binding then
 					local class = args[2].binding
 					if generated(class.name) then
-						evidence(class, moduleName or "controller")
+						evidence(class, moduleName or "controller", 4)
 					end
 					hint = "instance"
 				end
@@ -538,8 +642,24 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 				local field = take().raw
 				take("=")
 				local value = expression()
-				if value.binding and value.binding.isFunction then
-					evidence(value.binding, field)
+				if field == "Name" and value.stringValue then
+					result.objectName = value.stringValue
+				end
+				if
+					value.binding
+					and (
+						value.binding.isFunction
+						or field == "item"
+						or field == "button"
+						or field == "inputObject"
+						or field == "pouch"
+						or field == "scrollFrame"
+						or field == "ScrollBarThickness"
+						or field == "CornerRadius"
+						or field == "SliceScale"
+					)
+				then
+					evidence(value.binding, field, 3)
 				end
 			else
 				expression()
@@ -635,6 +755,7 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 			if member then
 				if binding then
 					binding.members[member] = true
+					binding.methodCount = (binding.methodCount or 0) + 1
 				end
 			else
 				evidence(binding, metadata[token.line])
@@ -722,8 +843,14 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 					if target.binding and value and value.isFunction then
 						target.binding.isFunction = true
 					end
-					if not target.binding and value and value.binding and value.binding.isFunction then
-						evidence(value.binding, target.hint)
+					if
+						not target.binding
+						and value
+						and value.binding
+						and target.hint ~= "__index"
+						and target.hint ~= "Parent"
+					then
+						evidence(value.binding, target.hint, 3)
 					end
 				end
 			elseif
@@ -757,7 +884,35 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 	if not ok then
 		return renameFactoryContext(source, lexemes)
 	end
-	local edits, inferences = {}, {}
+	local edits, inferences, allocated = {}, {}, {}
+	local function related(left, right)
+		local current = left
+		while current do
+			if current == right then
+				return true
+			end
+			current = current.parent
+		end
+		current = right
+		while current do
+			if current == left then
+				return true
+			end
+			current = current.parent
+		end
+		return false
+	end
+	local function unavailable(name, binding)
+		if occupied[name] then
+			return true
+		end
+		for _, other in ipairs(allocated[name] or {}) do
+			if related(binding.scope, other.scope) then
+				return true
+			end
+		end
+		return false
+	end
 	for _, binding in ipairs(bindings) do
 		if generated(binding.name) then
 			if binding.receiverCandidate then
@@ -784,9 +939,37 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 			if contextMembers >= 2 and next(binding.hints) == nil then
 				evidence(binding, "gameContext")
 			end
-			local hint, count = nil, 0
-			for name in pairs(binding.hints) do
-				hint, count = name, count + 1
+			if binding.methodCount and binding.methodCount >= 2 then
+				evidence(binding, moduleName or "controller", 4)
+			end
+			local members = binding.members
+			if members.UserInputType or members.UserInputState then
+				evidence(binding, "inputObject", 2)
+			elseif members.itemId or members.accessoryId or members.egg or members.hp and members.maxhp then
+				evidence(binding, "partyMember", 2)
+			elseif members.AbsolutePosition and members.AbsoluteSize then
+				evidence(binding, "guiObject", 2)
+			elseif members.X and members.Y then
+				evidence(binding, "position", 2)
+			elseif members.qty or members.icon and members.num then
+				evidence(binding, "item", 2)
+			elseif members.tookToPouch and members.tookItem then
+				evidence(binding, "itemTransferResult", 2)
+			elseif members.TextBounds then
+				evidence(binding, "textLabel", 2)
+			elseif members.CanvasPosition then
+				evidence(binding, "scrollFrame", 2)
+			end
+			if binding.fallback == "argument" and binding.receiverCandidate and next(members) then
+				evidence(binding, "controller", 2)
+			end
+			local hint, count, best = nil, 0, 0
+			for name, weight in pairs(binding.hints) do
+				if weight > best then
+					hint, count, best = name, 1, weight
+				elseif weight == best then
+					count = count + 1
+				end
 			end
 			if binding.name == "u1" then
 				hint, count = "_p", 1
@@ -797,11 +980,12 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 			end
 			if count == 1 and not generated(hint) then
 				local name, suffix = hint, 2
-				while occupied[name] do
+				while unavailable(name, binding) do
 					name = hint .. suffix
 					suffix = suffix + 1
 				end
-				occupied[name] = true
+				allocated[name] = allocated[name] or {}
+				table.insert(allocated[name], binding)
 				inferences[#inferences + 1] = { old = binding.name, name = name, line = binding.refs[1].line or 1 }
 				for _, token in ipairs(binding.refs) do
 					table.insert(edits, { token = token, name = name })
@@ -875,6 +1059,41 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 			return string.sub(source, start + 1, finish - 1)
 		end
 	end
+	local function numberEnd(start)
+		local prefix = string.lower(string.sub(source, start, start + 1))
+		local hexadecimal = prefix == "0x"
+		local binary = prefix == "0b"
+		local digits = hexadecimal and "[%da-fA-F_]" or binary and "[01_]" or "[%d_]"
+		local finish = start + ((hexadecimal or binary) and 2 or 0)
+		while string.match(string.sub(source, finish, finish), digits) do
+			finish = finish + 1
+		end
+		if
+			not binary
+			and string.sub(source, finish, finish) == "."
+			and string.sub(source, finish, finish + 1) ~= ".."
+		then
+			finish = finish + 1
+			while string.match(string.sub(source, finish, finish), digits) do
+				finish = finish + 1
+			end
+		end
+		local exponent = string.sub(source, finish, finish)
+		if not binary and string.match(exponent, hexadecimal and "[pP]" or "[eE]") then
+			local exponentEnd = finish + 1
+			local sign = string.sub(source, exponentEnd, exponentEnd)
+			if sign == "+" or sign == "-" then
+				exponentEnd = exponentEnd + 1
+			end
+			if string.match(string.sub(source, exponentEnd, exponentEnd), "%d") then
+				finish = exponentEnd + 1
+				while string.match(string.sub(source, finish, finish), "[%d_]") do
+					finish = finish + 1
+				end
+			end
+		end
+		return finish
+	end
 	-- Cleanup and factory-context fallback scan templates; descriptive inference stays conservative.
 	-- Keep template contents opaque, including nested templates in expressions.
 	local skipTemplate
@@ -923,10 +1142,20 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 					if not finish then
 						return
 					end
+					if pair ~= "--" then
+						templateToken(cursor, finish + #close - 1, "literal")
+					end
 					cursor = finish + #close
 				else
 					cursor = string.find(source, "\n", begin, true) or length + 1
 				end
+			elseif
+				string.match(char, "%d")
+				or char == "." and string.match(string.sub(source, cursor + 1, cursor + 1), "%d")
+			then
+				local finish = numberEnd(cursor)
+				templateToken(cursor, finish - 1)
+				cursor = finish
 			elseif string.match(char, "[%a_]") then
 				local _, finish = string.find(source, "[%a_][%w_]*", cursor)
 				templateToken(cursor, finish)
@@ -943,26 +1172,52 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 				templateToken(cursor, cursor)
 				cursor = cursor + 1
 			else
-				if not string.match(char, "%s") then
-					templateToken(cursor, cursor)
+				local triple = string.sub(source, cursor, cursor + 2)
+				local size = 1
+				if triple == "..." or triple == "..=" or triple == "//=" then
+					size = 3
+				elseif
+					pair == "=="
+					or pair == "~="
+					or pair == "<="
+					or pair == ">="
+					or pair == "+="
+					or pair == "-="
+					or pair == "*="
+					or pair == "/="
+					or pair == "%="
+					or pair == "^="
+					or pair == ".."
+					or pair == "//"
+					or pair == "::"
+					or pair == "->"
+				then
+					size = 2
 				end
-				cursor = cursor + 1
+				if not string.match(char, "%s") then
+					templateToken(cursor, cursor + size - 1)
+				end
+				cursor = cursor + size
 			end
 		end
 	end
 	skipTemplate = function(start)
+		templateToken(start, start, "template")
 		local cursor = start + 1
 		while cursor <= length do
 			local char = string.sub(source, cursor, cursor)
 			if char == "\\" then
 				cursor = cursor + 2
 			elseif char == "`" then
+				templateToken(cursor, cursor, "templateEnd")
 				return cursor
 			elseif char == "{" then
+				templateToken(cursor, cursor, "templateExpressionStart")
 				local finish = skipExpression(cursor + 1)
 				if not finish then
 					return
 				end
+				templateToken(finish, finish, "templateExpressionEnd")
 				cursor = finish + 1
 			else
 				cursor = cursor + 1
@@ -980,7 +1235,7 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 			if not finish then
 				return source
 			end
-			consume(finish, true, "template")
+			consume(finish, true)
 		elseif pair == "--" or char == "[" and longBracket(position) ~= nil then
 			local start = pair == "--" and position + 2 or position
 			local equals = longBracket(start)
@@ -1018,38 +1273,7 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 				string.match(char, "%d")
 				or char == "." and string.match(string.sub(source, position + 1, position + 1), "%d")
 			then
-				local prefix = string.lower(string.sub(source, position, position + 1))
-				local hexadecimal = prefix == "0x"
-				local binary = prefix == "0b"
-				local digits = hexadecimal and "[%da-fA-F_]" or binary and "[01_]" or "[%d_]"
-				local finish = position + ((hexadecimal or binary) and 2 or 0)
-				while string.match(string.sub(source, finish, finish), digits) do
-					finish = finish + 1
-				end
-				if
-					not binary
-					and string.sub(source, finish, finish) == "."
-					and string.sub(source, finish, finish + 1) ~= ".."
-				then
-					finish = finish + 1
-					while string.match(string.sub(source, finish, finish), digits) do
-						finish = finish + 1
-					end
-				end
-				local exponent = string.sub(source, finish, finish)
-				if not binary and string.match(exponent, hexadecimal and "[pP]" or "[eE]") then
-					local exponentEnd = finish + 1
-					local sign = string.sub(source, exponentEnd, exponentEnd)
-					if sign == "+" or sign == "-" then
-						exponentEnd = exponentEnd + 1
-					end
-					if string.match(string.sub(source, exponentEnd, exponentEnd), "%d") then
-						finish = exponentEnd + 1
-						while string.match(string.sub(source, finish, finish), "[%d_]") do
-							finish = finish + 1
-						end
-					end
-				end
+				local finish = numberEnd(position)
 				token = string.sub(source, position, finish - 1)
 			elseif string.match(char, "[%a_]") then
 				local _, finish = string.find(source, "[%a_][%w_]*", position)
@@ -1085,6 +1309,11 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 	end
 
 	if cleanComments then
+		for _, token in ipairs(templateTokens) do
+			if token.text == "template" then
+				lexemes[#lexemes + 1] = token
+			end
+		end
 		local firstCode
 		for _, token in ipairs(lexemes) do
 			if token.text ~= "comment" then
@@ -1117,6 +1346,9 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 		for _, token in ipairs(templateTokens) do
 			lexemes[#lexemes + 1] = token
 		end
+		table.sort(lexemes, function(a, b)
+			return a.start < b.start
+		end)
 		return guessLuauVariableNames(source, lexemes, annotate, moduleName)
 	end
 

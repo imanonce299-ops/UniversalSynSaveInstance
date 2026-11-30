@@ -140,12 +140,13 @@ print(x)
 Formatting preserves token spelling, literal contents, Luau directives, and CRLF
 line endings. Name guessing only replaces resolved variable identifiers. Semicolons stay in place to preserve statement boundaries. This is
 not a full parser: it does not wrap long expressions or expand every form of
-minified code. Layout/name inference remains conservative for backtick
-interpolation and unbalanced blocks; ordinary comment cleanup is a separate pass.
+minified code. Layout remains conservative for backtick interpolation and unbalanced blocks;
+name inference now parses interpolation expressions, and comment cleanup is a separate pass.
 
 ### Guessed variable names
 
-Generated `uN`/`vN`/`pN` local variables, parameters, and local functions receive
+Generated `uN`/`vN`/`pN` and call-return labels such as `Color3_fromRGB_ret`
+for local variables, parameters, and local functions receive
 descriptive guesses when the source provides enough clues. This always runs
 before formatting, including supported Luau parameter and local type annotations.
 Every resolved local or parameter binding named `u1` becomes `_p` (or `_p2`,
@@ -189,13 +190,20 @@ The renamer resolves lexical bindings, including closures, local shadowing,
 loop variables, and repeat/until scopes. It updates declarations and references
 while preserving property names, table field names, and strings.
 Names already used by a local or global get a numeric suffix to avoid collisions.
+Separate sibling scopes can reuse inferred names; ancestor/descendant scopes keep
+distinct names so captures remain correct. Assignment destinations take precedence
+over generic constructor names: a frame assigned to `selectionGui` becomes
+`selectionGui`, and a rounded frame assigned to `hpbar` becomes `hpbar`. Indexed
+collections such as `partyData` and `partyGui` suggest `partyMember` and `partySlot`.
+RGB constants receive approximate color labels, and named UI constructors can use
+their `Name` property. These are descriptive guesses, not recovered original names.
 Conflicting clues or a lack of clues use a neutral fallback rather than retaining
 a generated name. Unresolved globals and public keys are preserved.
 
 These are inferred labels, not recovered original names. A limited parser supports
 common decompiled Lua/Luau statements, generalized iteration, and compound
 assignments. Unsupported syntax (including complex type expressions, type assertions,
-generic functions and backtick interpolation) leaves
+generic functions) leaves
 **all names in that script** unchanged. Explicit `SourceCache` entries pass
 through the same readability pass on export. The supplied `SourceCache` and shared
 decompiler cache remain unchanged.
@@ -348,4 +356,10 @@ Run the native factory-fallback regression suite with:
 
 ```powershell
 python tests/factory_context.py <path-to-luau.exe>
+```
+
+The bag-module naming regression, including nested interpolation, runs with:
+
+```powershell
+python tests/readable_names.py <path-to-luau.exe>
 ```
