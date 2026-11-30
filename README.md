@@ -140,16 +140,20 @@ print(x)
 Formatting preserves token spelling, literal contents, Luau directives, and CRLF
 line endings. Name guessing only replaces resolved variable identifiers. Semicolons stay in place to preserve statement boundaries. This is
 not a full parser: it does not wrap long expressions or expand every form of
-minified code. Scripts with backtick interpolation, ambiguous conditional
-expressions, or unbalanced blocks are preserved unchanged.
+minified code. Layout/name inference remains conservative for backtick
+interpolation and unbalanced blocks; ordinary comment cleanup is a separate pass.
 
 ### Guessed variable names
 
 Generated `uN`/`vN`/`pN` local variables, parameters, and local functions receive
 descriptive guesses when the source provides enough clues. This always runs
 before formatting, including supported Luau parameter and local type annotations.
-The outer returned module factory's `u1` parameter becomes `_p` (or `_p2` when
-needed to avoid a collision), including all captured references.
+Every resolved local or parameter binding named `u1` becomes `_p` (or `_p2`,
+`_p3`, etc. when required to avoid collisions), including all captured references.
+When there is no unique descriptive clue, generated bindings still get readable
+role-based fallbacks: `value`, `argument`, `callback`, `index`, `key`, `item`,
+`flag`, `numberValue`, `text`, `data`, or `result`. An uninitialized `local v7`
+therefore becomes `local value`, with a suffix when needed.
 
 Exported scripts omit ordinary comments throughout the source, including headers,
 inline line-number metadata, and nested upvalue/decompiler notes. Luau directives,
@@ -178,12 +182,13 @@ The renamer resolves lexical bindings, including closures, local shadowing,
 loop variables, and repeat/until scopes. It updates declarations and references
 while preserving property names, table field names, and strings.
 Names already used by a local or global get a numeric suffix to avoid collisions.
-Conflicting clues or a lack of clues leave a variable unchanged.
+Conflicting clues or a lack of clues use a neutral fallback rather than retaining
+a generated name. Unresolved globals and public keys are preserved.
 
 These are inferred labels, not recovered original names. A limited parser supports
 common decompiled Lua/Luau statements, generalized iteration, and compound
-assignments. Unsupported syntax (including type annotations, type assertions,
-generic functions, conditional expressions, and backtick interpolation) leaves
+assignments. Unsupported syntax (including complex type expressions, type assertions,
+generic functions and backtick interpolation) leaves
 **all names in that script** unchanged. Explicit `SourceCache` entries pass
 through the same readability pass on export. The supplied `SourceCache` and shared
 decompiler cache remain unchanged.

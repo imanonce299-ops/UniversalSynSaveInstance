@@ -140,7 +140,7 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 			current = current.parent
 		end
 	end
-	local function annotation(stops)
+	local function annotation(stops, bodyBoundary)
 		if not accept(":") then
 			return
 		end
@@ -214,7 +214,11 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 		end
 		parseType()
 		assert(
-			stops[text()] or text() == ";" or not peek() or peek().line > tokens[cursor - 1].line,
+			stops[text()]
+				or text() == ";"
+				or not peek()
+				or peek().line > tokens[cursor - 1].line
+				or bodyBoundary and peek().identifier,
 			"Unsupported type boundary"
 		)
 	end
@@ -284,7 +288,23 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 	local function primary()
 		local value, token = {}, peek()
 		assert(token, "Missing expression")
-		if accept("(") then
+		if accept("if") then
+			expression()
+			take("then")
+			local branch = expression()
+			local hint = branch.hint
+			while accept("elseif") do
+				expression()
+				take("then")
+				branch = expression()
+				if branch.hint ~= hint then
+					hint = nil
+				end
+			end
+			take("else")
+			branch = expression()
+			value = { hint = branch.hint == hint and hint or nil }
+		elseif accept("(") then
 			value = expression()
 			take(")")
 			-- A parenthesized name is not an assignable local.
@@ -295,6 +315,7 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 			functionBody(false, wrapper)
 			value.functionHint = metadata[fn.line]
 			value.isFunction = true
+			value.fallback = "callback"
 		elseif text() == "{" then
 			value = tableBody()
 		elseif token.identifier then
@@ -313,6 +334,13 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 		then
 			take()
 			value.stringValue = stringValue(token)
+			if token.raw == "true" or token.raw == "false" then
+				value.fallback = "flag"
+			elseif string.match(token.raw, "^%d") or string.match(token.raw, "^%.%d") then
+				value.fallback = "numberValue"
+			elseif token.raw ~= "nil" and token.raw ~= "..." then
+				value.fallback = "text"
+			end
 		else
 			error("Unsupported expression")
 		end
@@ -330,7 +358,7 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 			elseif accept(":") then
 				local method = identifier().raw
 				local args = arguments()
-				value = { hint = callHint({ hint = method }, args), called = true }
+				value = { hint = callHint({ hint = method }, args), called = true, fallback = "result" }
 			elseif
 				text() == "("
 				or text() == "{"
@@ -350,7 +378,7 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 					end
 					hint = "instance"
 				end
-				value = { hint = hint, called = true }
+				value = { hint = hint, called = true, fallback = "result" }
 			else
 				break
 			end
@@ -384,7 +412,7 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 	end
 	tableBody = function()
 		take("{")
-		local result = {}
+		local result = { fallback = "data" }
 		while text() ~= "}" do
 			if accept("[") then
 				expression()
@@ -420,6 +448,7 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 					break
 				end
 				local binding = declare(identifier())
+				binding.fallback = "argument"
 				if wrapper and binding.name == "u1" then
 					binding.preferred = "_p"
 				end
@@ -435,6 +464,19 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 			until not accept(",")
 		end
 		take(")")
+		annotation(
+			{
+				["return"] = true,
+				["local"] = true,
+				["if"] = true,
+				["for"] = true,
+				["while"] = true,
+				["repeat"] = true,
+				["do"] = true,
+				["end"] = true,
+			},
+			true
+		)
 		block()
 		take("end")
 		leave()
@@ -463,6 +505,7 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 					local binding = declare(name)
 					local value = values[index]
 					binding.isFunction = value and value.isFunction
+					binding.fallback = value and value.fallback
 					evidence(binding, value and (value.functionHint or value.hint))
 				end
 			end
@@ -527,7 +570,8 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 			while accept(",") do
 				table.insert(names, identifier())
 			end
-			if accept("=") then
+			local numeric = accept("=")
+			if numeric then
 				expression()
 				take(",")
 				expression()
@@ -540,8 +584,9 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 			end
 			take("do")
 			enter()
-			for _, name in ipairs(names) do
-				declare(name)
+			for index, name in ipairs(names) do
+				local binding = declare(name)
+				binding.fallback = numeric and "index" or index == 1 and "key" or "item"
 			end
 			block()
 			take("end")
@@ -631,8 +676,12 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 			for name in pairs(binding.hints) do
 				hint, count = name, count + 1
 			end
-			if binding.preferred then
+			if binding.name == "u1" then
+				hint, count = "_p", 1
+			elseif binding.preferred then
 				hint, count = binding.preferred, 1
+			elseif count ~= 1 then
+				hint, count = binding.isFunction and "callback" or binding.fallback or "value", 1
 			end
 			if count == 1 and not generated(hint) then
 				local name, suffix = hint, 2
