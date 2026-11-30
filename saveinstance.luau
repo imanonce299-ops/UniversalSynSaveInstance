@@ -34,7 +34,7 @@ end
 -- BEGIN SOURCE FORMATTER
 -- A deliberately limited parser: unsupported grammar leaves all names unchanged.
 -- Bindings are resolved before replacements, including captures and shadowing.
-local function guessLuauVariableNames(source, lexemes, annotate)
+local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 	local tokens, occupied, bindings = {}, { self = true, _ENV = true }, {}
 	local keywords = {}
 	for word in
@@ -70,8 +70,22 @@ local function guessLuauVariableNames(source, lexemes, annotate)
 	local function evidence(binding, hint)
 		if binding and hint then
 			hint = camel(hint)
-			if hint and not keywords[hint] then
+			if hint and not keywords[hint] and not string.match(hint, "^[uvp]%d+$") then
 				binding.hints[hint] = true
+			end
+		end
+	end
+	local function generated(name)
+		return string.match(name, "^[uvp]%d+$") ~= nil
+	end
+	-- Only declarations are renamed; exported field/method names remain API keys.
+	local metadata = {}
+	for _, token in ipairs(lexemes) do
+		if token.text == "comment" then
+			local raw = string.sub(source, token.start, token.finish)
+			local hint = string.match(raw, "Name:%s*([%a_][%w_]*)")
+			if hint then
+				metadata[token.line] = hint
 			end
 		end
 	end
@@ -125,6 +139,84 @@ local function guessLuauVariableNames(source, lexemes, annotate)
 			end
 			current = current.parent
 		end
+	end
+	local function annotation(stops)
+		if not accept(":") then
+			return
+		end
+		local parseType
+		local function typeName()
+			local token = take()
+			assert(
+				token.identifier
+					or token.raw == "nil"
+					or token.raw == "true"
+					or token.raw == "false"
+					or string.sub(token.raw, 1, 1) == '"'
+					or string.sub(token.raw, 1, 1) == "'",
+				"Unsupported type"
+			)
+			assert(token.raw ~= "typeof", "Type expressions require reference tracking")
+			if token.identifier then
+				occupied[token.raw] = true
+			end
+		end
+		parseType = function()
+			if accept("{") then
+				while text() ~= "}" do
+					if accept("[") then
+						parseType()
+						take("]")
+						take(":")
+						parseType()
+					elseif peek() and peek().identifier and text(1) == ":" then
+						typeName()
+						take(":")
+						parseType()
+					else
+						parseType()
+					end
+					if not accept(",") and not accept(";") then
+						break
+					end
+				end
+				take("}")
+			elseif accept("(") then
+				if text() ~= ")" then
+					repeat
+						if peek() and peek().identifier and text(1) == ":" then
+							typeName()
+							take(":")
+						end
+						parseType()
+					until not accept(",")
+				end
+				take(")")
+				if accept("->") then
+					parseType()
+				end
+			else
+				typeName()
+				while accept(".") do
+					typeName()
+				end
+				if accept("<") then
+					repeat
+						parseType()
+					until not accept(",")
+					take(">")
+				end
+			end
+			accept("?")
+			if accept("|") or accept("&") then
+				parseType()
+			end
+		end
+		parseType()
+		assert(
+			stops[text()] or text() == ";" or not peek() or peek().line > tokens[cursor - 1].line,
+			"Unsupported type boundary"
+		)
 	end
 	local expression, expressionList, block, functionBody, tableBody
 	local precedence = {
@@ -198,9 +290,13 @@ local function guessLuauVariableNames(source, lexemes, annotate)
 			-- A parenthesized name is not an assignable local.
 			value = { hint = value.hint, stringValue = value.stringValue }
 		elseif accept("function") then
-			functionBody(false)
+			local fn = tokens[cursor - 1]
+			local wrapper = scope.parent == nil and tokens[cursor - 2] and tokens[cursor - 2].raw == "return"
+			functionBody(false, wrapper)
+			value.functionHint = metadata[fn.line]
+			value.isFunction = true
 		elseif text() == "{" then
-			tableBody()
+			value = tableBody()
 		elseif token.identifier then
 			take()
 			value = { binding = reference(token), hint = token.raw }
@@ -246,7 +342,15 @@ local function guessLuauVariableNames(source, lexemes, annotate)
 					) == "[")
 			then
 				local args = arguments()
-				value = { hint = callHint(value, args), called = true }
+				local hint = callHint(value, args)
+				if value.hint == "setmetatable" and args[2] and args[2].binding then
+					local class = args[2].binding
+					if generated(class.name) then
+						evidence(class, moduleName or "controller")
+					end
+					hint = "instance"
+				end
+				value = { hint = hint, called = true }
 			else
 				break
 			end
@@ -280,6 +384,7 @@ local function guessLuauVariableNames(source, lexemes, annotate)
 	end
 	tableBody = function()
 		take("{")
+		local result = {}
 		while text() ~= "}" do
 			if accept("[") then
 				expression()
@@ -287,9 +392,12 @@ local function guessLuauVariableNames(source, lexemes, annotate)
 				take("=")
 				expression()
 			elseif peek() and peek().identifier and text(1) == "=" then
-				take()
+				local field = take().raw
 				take("=")
-				expression() -- Named field, not a variable reference.
+				local value = expression()
+				if value.binding and value.binding.isFunction then
+					evidence(value.binding, field)
+				end
 			else
 				expression()
 			end
@@ -298,8 +406,9 @@ local function guessLuauVariableNames(source, lexemes, annotate)
 			end
 		end
 		take("}")
+		return result
 	end
-	functionBody = function(method)
+	functionBody = function(method, wrapper, receiver)
 		take("(")
 		enter()
 		if method then
@@ -310,7 +419,19 @@ local function guessLuauVariableNames(source, lexemes, annotate)
 				if accept("...") then
 					break
 				end
-				declare(identifier())
+				local binding = declare(identifier())
+				if wrapper and binding.name == "u1" then
+					binding.preferred = "_p"
+				end
+				if receiver and generated(binding.name) then
+					if receiver == "options" then
+						evidence(binding, "options")
+					else
+						binding.receiverCandidate = true
+					end
+					receiver = false
+				end
+				annotation({ [","] = true, [")"] = true })
 			until not accept(",")
 		end
 		take(")")
@@ -325,28 +446,45 @@ local function guessLuauVariableNames(source, lexemes, annotate)
 		end
 		if accept("local") then
 			if accept("function") then
-				declare(identifier())
+				local token = identifier()
+				local binding = declare(token)
+				binding.isFunction = true
+				evidence(binding, metadata[token.line])
 				functionBody(false)
 			else
 				local names = { identifier() }
+				annotation({ [","] = true, ["="] = true })
 				while accept(",") do
 					table.insert(names, identifier())
+					annotation({ [","] = true, ["="] = true })
 				end
 				local values = accept("=") and expressionList() or {}
 				for index, name in ipairs(names) do
-					evidence(declare(name), values[index] and values[index].hint)
+					local binding = declare(name)
+					local value = values[index]
+					binding.isFunction = value and value.isFunction
+					evidence(binding, value and (value.functionHint or value.hint))
 				end
 			end
 		elseif accept("function") then
-			reference(identifier())
+			local token = identifier()
+			local binding = reference(token)
+			local member
 			while accept(".") do
-				identifier()
+				member = identifier().raw
 			end
 			local method = accept(":")
 			if method then
-				identifier()
+				member = identifier().raw
 			end
-			functionBody(method)
+			if member then
+				if binding then
+					binding.members[member] = true
+				end
+			else
+				evidence(binding, metadata[token.line])
+			end
+			functionBody(method, false, not method and member and (member == "new" and "options" or "instance"))
 		elseif accept("if") then
 			expression()
 			take("then")
@@ -422,7 +560,14 @@ local function guessLuauVariableNames(source, lexemes, annotate)
 			if accept("=") then
 				local values = expressionList()
 				for index, target in ipairs(targets) do
-					evidence(target.binding, values[index] and values[index].hint)
+					local value = values[index]
+					evidence(target.binding, value and (value.functionHint or value.hint))
+					if target.binding and value and value.isFunction then
+						target.binding.isFunction = true
+					end
+					if not target.binding and value and value.binding and value.binding.isFunction then
+						evidence(value.binding, target.hint)
+					end
 				end
 			elseif
 				text() == "+="
@@ -457,7 +602,15 @@ local function guessLuauVariableNames(source, lexemes, annotate)
 	end
 	local edits, inferences = {}, {}
 	for _, binding in ipairs(bindings) do
-		if string.match(binding.name, "^[uv]%d+$") then
+		if generated(binding.name) then
+			if binding.receiverCandidate then
+				for member in pairs(binding.members) do
+					if string.sub(member, 1, 1) == "_" then
+						evidence(binding, "instance")
+						break
+					end
+				end
+			end
 			local contextMembers = 0
 			for _, member in ipairs({
 				"Utilities",
@@ -478,14 +631,17 @@ local function guessLuauVariableNames(source, lexemes, annotate)
 			for name in pairs(binding.hints) do
 				hint, count = name, count + 1
 			end
-			if count == 1 and not string.match(hint, "^[uv]%d+$") then
+			if binding.preferred then
+				hint, count = binding.preferred, 1
+			end
+			if count == 1 and not generated(hint) then
 				local name, suffix = hint, 2
 				while occupied[name] do
 					name = hint .. suffix
 					suffix = suffix + 1
 				end
 				occupied[name] = true
-                inferences[#inferences + 1] = {old = binding.name, name = name, line = binding.refs[1].line or 1}
+				inferences[#inferences + 1] = { old = binding.name, name = name, line = binding.refs[1].line or 1 }
 				for _, token in ipairs(binding.refs) do
 					table.insert(edits, { token = token, name = name })
 				end
@@ -502,27 +658,38 @@ local function guessLuauVariableNames(source, lexemes, annotate)
 		start = edit.token.finish + 1
 	end
 	table.insert(parts, string.sub(source, start))
-    local renamed = table.concat(parts)
-    if annotate and #inferences > 0 then
-        local newline = string.find(source, "\r\n", 1, true) and "\r\n" or "\n"
-        local comments = {}
-        for _, inferred in ipairs(inferences) do
-            comments[#comments + 1] = "-- USSI inference: " .. inferred.old .. " -> " .. inferred.name
-                .. "; original declaration line " .. inferred.line .. "; heuristic name"
-        end
-        local offset = 1
-        while string.sub(renamed, offset, offset + 2) == "--!" do
-            local finish = string.find(renamed, "\n", offset, true)
-            if not finish then offset = #renamed + 1; break end
-            offset = finish + 1
-        end
-        renamed = string.sub(renamed, 1, offset - 1) .. table.concat(comments, newline) .. newline .. string.sub(renamed, offset)
-    end
+	local renamed = table.concat(parts)
+	if annotate and #inferences > 0 then
+		local newline = string.find(source, "\r\n", 1, true) and "\r\n" or "\n"
+		local comments = {}
+		for _, inferred in ipairs(inferences) do
+			comments[#comments + 1] = "-- USSI inference: "
+				.. inferred.old
+				.. " -> "
+				.. inferred.name
+				.. "; original declaration line "
+				.. inferred.line
+				.. "; heuristic name"
+		end
+		local offset = 1
+		while string.sub(renamed, offset, offset + 2) == "--!" do
+			local finish = string.find(renamed, "\n", offset, true)
+			if not finish then
+				offset = #renamed + 1
+				break
+			end
+			offset = finish + 1
+		end
+		renamed = string.sub(renamed, 1, offset - 1)
+			.. table.concat(comments, newline)
+			.. newline
+			.. string.sub(renamed, offset)
+	end
 	return renamed
 end
 
 -- Preserve token spelling and literal contents while improving whitespace.
-local function formatLuauSource(source, reflowed, guessNames, annotate)
+local function formatLuauSource(source, reflowed, guessNames, annotate, moduleName, cleanComments)
 	local lines, tokens, protected, lexemes = {}, {}, {}, {}
 	local line, position, length = 1, 1, #source
 	local function consume(finish, literal, token)
@@ -657,8 +824,39 @@ local function formatLuauSource(source, reflowed, guessNames, annotate)
 		end
 	end
 
+	if cleanComments then
+		local firstCode
+		for _, token in ipairs(lexemes) do
+			if token.text ~= "comment" then
+				firstCode = token.start
+				break
+			end
+		end
+		-- Keep diagnostics for scripts with no executable source.
+		if not firstCode then
+			return source
+		end
+		local parts, start = {}, 1
+		for _, token in ipairs(lexemes) do
+			if token.text == "comment" then
+				local raw = string.sub(source, token.start, token.finish)
+				local directive = string.sub(raw, 1, 3) == "--!"
+				local inference = annotate and string.find(raw, "-- USSI inference:", 1, true) == 1
+				local metadataComment = string.match(raw, "^%-%-%s*Line:%s*%d+")
+					or string.match(raw, "^%-%-%s*upvalues:")
+				if (token.start < firstCode and not directive and not inference) or metadataComment then
+					parts[#parts + 1] = string.sub(source, start, token.start - 1)
+					-- A separating space prevents neighbouring tokens joining after a block comment.
+					parts[#parts + 1] = " " .. string.gsub(raw, "[^\r\n]", "")
+					start = token.finish + 1
+				end
+			end
+		end
+		parts[#parts + 1] = string.sub(source, start)
+		return (string.gsub(table.concat(parts), "^%s+", ""))
+	end
 	if guessNames then
-		return guessLuauVariableNames(source, lexemes, annotate)
+		return guessLuauVariableNames(source, lexemes, annotate, moduleName)
 	end
 
 	local stack = {}
@@ -862,10 +1060,23 @@ end
 
 local function formatScriptSource(source, formatter, instance, guessNames, annotate)
 	if guessNames then
-		local ok, renamed = pcall(formatLuauSource, source, false, true, annotate)
+		local moduleName
+		if instance then
+			local ok, name = pcall(function()
+				return instance.Name
+			end)
+			if ok and type(name) == "string" and string.match(name, "^[%a_][%w_]*$") then
+				moduleName = name
+			end
+		end
+		local ok, renamed = pcall(formatLuauSource, source, false, true, annotate, moduleName)
 		if ok then
 			source = renamed
 		end
+	end
+	local cleaned, result = pcall(formatLuauSource, source, false, false, annotate, nil, true)
+	if cleaned then
+		source = result
 	end
 	if not formatter then
 		return source
@@ -5325,7 +5536,7 @@ end
 --- @field Object Instance | false -- Save this [Instance] instead of the whole place. The script saves a model if you do not set `IsModel = false`. If you pass `game`, it saves the place and uses `full` mode. You must pass an [Instance], not a name. ___Default:___ false
 --- @field IsModel boolean -- Save a model (`.rbxm`/`.rbxmx`) instead of a place (`.rbxl`/`.rbxlx`). `Object` turns this on unless you set it yourself. Passing a list of Instances as an argument also turns it on. ___Default:___ false
 --- @field ShowStatus boolean -- Show a status label on the screen. It shows the size while saving, then the final size and time. ___Default:___ true
---- @field AnnotateGuessedNames boolean -- Add trace comments mapping generated names to inferred names and original declaration lines. ___Default:___ true
+--- @field AnnotateGuessedNames boolean -- Optionally add trace comments mapping generated names to inferred names and original declaration lines. ___Default:___ false
 --- @field SaveReport boolean -- Embed a SaveReport ModuleScript and write a final JSON sidecar report. USSI.LastReport is always available. ___Default:___ true
 --- @field Resume boolean -- Persist successful source checkpoints and recover a fully staged interrupted output for this place before taking a new snapshot. Requires readfile/writefile/isfile. ___Default:___ true
 --- @field ResumeOnly boolean -- Recover a prepared output checkpoint without collecting a new snapshot; error if none is ready. ___Default:___ false
@@ -5514,7 +5725,7 @@ local function synsaveinstance(...)
 		SaveBytecode = false,
 		BytecodeTimeout = 3,
 		SourceCache = false,
-        AnnotateGuessedNames = true,
+        AnnotateGuessedNames = false,
         SaveReport = true,
         Resume = true,
         ResumeOnly = false,

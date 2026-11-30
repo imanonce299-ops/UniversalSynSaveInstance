@@ -137,7 +137,7 @@ local x = 1;
 print(x)
 ```
 
-Formatting preserves token spelling, literal contents, block comments, and CRLF
+Formatting preserves token spelling, literal contents, body comments, and CRLF
 line endings. Name guessing only replaces resolved variable identifiers. Semicolons stay in place to preserve statement boundaries. This is
 not a full parser: it does not wrap long expressions or expand every form of
 minified code. Scripts with backtick interpolation, ambiguous conditional
@@ -145,20 +145,24 @@ expressions, or unbalanced blocks are preserved unchanged.
 
 ### Guessed variable names
 
-Generated `uN`/`vN` local variables and parameters receive descriptive guesses
-when the source provides enough clues. This always runs before formatting.
-`AnnotateGuessedNames = true` adds trace comments by default:
+Generated `uN`/`vN`/`pN` local variables, parameters, and local functions receive
+descriptive guesses when the source provides enough clues. This always runs
+before formatting, including supported Luau parameter and local type annotations.
+The outer returned module factory's `u1` parameter becomes `_p` (or `_p2` when
+needed to avoid a collision), including all captured references.
 
-```lua
--- USSI inference: u3 -> completedEvents; original declaration line 2; heuristic name
-local completedEvents = context.PlayerData.completedEvents
-```
+Exported scripts omit leading ordinary header comments and decompiler `Line:`
+and `upvalues:` metadata. Luau directives, string literals, useful body comments,
+and comment-only failure diagnostics remain intact. Raw source caches are unchanged.
+`AnnotateGuessedNames` now defaults to `false` for a clean script header. Setting
+it to `true` explicitly retains optional inference trace comments.
 
-The line number refers to the captured input before renaming (including save
-metadata), not a recovered developer source line. Leading Luau directives are
-preserved. Each shadowed binding gets its own annotation; running the pass again
-does not duplicate the comments. Set `AnnotateGuessedNames = false` to omit the
-comments while keeping name inference enabled.
+Local function names can use decompiler `Name:` metadata or the exported field
+they are assigned to. Public function/method keys such as `new`, `Open`, and
+`Close` stay intact so existing callers keep working. Generated constructor
+parameters can become `options`, constructed objects become `instance`, and
+module tables used with `setmetatable` use the script's name where valid.
+Unsupported grammar leaves names unchanged rather than guessing across scopes.
 
 Examples of inference:
 
@@ -166,11 +170,11 @@ Examples of inference:
 - `u4 = context.NPCChat` → `npcChat`
 - `local v6 = context.Utilities.createSound("Ambient", {})` → `ambientSound`
 - A parameter used to access multiple context members such as `Utilities` and
-  `PlayerData` → `gameContext`
+  `PlayerData` → `gameContext` (the outer `u1` factory parameter uses `_p`)
 
 The renamer resolves lexical bindings, including closures, local shadowing,
 loop variables, and repeat/until scopes. It updates declarations and references
-while preserving property names, table field names, strings, and comments.
+while preserving property names, table field names, and strings.
 Names already used by a local or global get a numeric suffix to avoid collisions.
 Conflicting clues or a lack of clues leave a variable unchanged.
 

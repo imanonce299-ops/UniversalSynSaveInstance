@@ -162,7 +162,7 @@ sourceEnv.OPTIONS.FormatSource = true
 sourceEnv.SaveBytecode = function()
 	return "--[=[\n  bytecode end then\n]=]\n"
 end
-assert(selectSource(instance):find("--[=[\n  bytecode end then\n]=]\n", 1, true))
+equal(selectSource(instance):find("bytecode end then", 1, true), nil)
 
 local function guess(input)
 	return apply(input, false, nil, true)
@@ -186,7 +186,7 @@ renameFixture(
 )
 renameFixture(
 	"return function(u1) local a = u1.Utilities; local b = u1.PlayerData; return u1 end",
-	"return function(gameContext) local a = gameContext.Utilities; local b = gameContext.PlayerData; return gameContext end"
+	"return function(_p) local a = _p.Utilities; local b = _p.PlayerData; return _p end"
 )
 renameFixture(
 	"local u1 = obj.Health; return {u1 = u1, text = 'u1'} -- u1\n",
@@ -218,7 +218,7 @@ renameFixture(
 	"local u1 = obj.Health; local u2 = obj.Health; return u1, u2",
 	"local health = obj.Health; local health2 = obj.Health; return health, health2"
 )
-renameFixture("local u1: number = obj.Health; return u1", "local u1: number = obj.Health; return u1")
+renameFixture("local u1: number = obj.Health; return u1", "local health: number = obj.Health; return health")
 renameFixture("local u1 = obj.Health; return `value {u1}`", "local u1 = obj.Health; return `value {u1}`")
 renameFixture(
 	"local u1 = if ready then obj.Health else obj.Speed; return u1",
@@ -344,4 +344,59 @@ equal(shadowAnnotated:find("u1 -> speed", 1, true) ~= nil, true)
 local semantic = "local obj={Health=4};local u1=obj.Health;local function f()return u1 end;return f()"
 equal(assert(load(apply(semantic, true, nil, true, true)))(), assert(load(semantic))())
 
+-- Screenshot-style typed constructor, context capture, and dot receiver.
+local screenshot = [[-- Decompiled header
+return function(u1) -- Line: 22
+    local u2 = {};
+    u2.__index = u2;
+    function u2.new(p6: table) -- Line: 42
+        -- upvalues: u1 (copy), u2 (copy)
+        local surfaceGui = p6.surfaceGui;
+        local v7 = u1.InputManager.createContext("BoardFocusView", {});
+        local u8 = setmetatable({_surfaceGui = surfaceGui}, u2);
+        return u8;
+    end;
+    function u2.Open(u9) -- Line: 87
+        if u9._open then return end;
+        u9._open = true;
+    end;
+    return u2;
+end]]
+local readable = apply(screenshot, true, {Name = "BoardFocusView"}, true)
+for _, expected in ipairs({"return function(_p)", "local boardFocusView = {}", "function boardFocusView.new(options: table)",
+    "_p.InputManager.createContext", "local instance = setmetatable", "function boardFocusView.Open(instance2)", "instance2._open"}) do
+    equal(readable:find(expected, 1, true) ~= nil, true)
+end
+for _, unwanted in ipairs({"Decompiled header", "Line:", "upvalues:", "USSI inference:"}) do
+    equal(readable:find(unwanted, 1, true), nil)
+end
+equal(apply(readable, true, {Name = "BoardFocusView"}, true), readable)
+local namedFunction = guess("local function u4() -- Line: 1, Name: refreshView\n return 7 end; return u4()")
+equal(namedFunction:find("local function refreshView()", 1, true) ~= nil, true)
+equal(namedFunction:find("Line:", 1, true), nil)
+equal(assert(load(namedFunction))(), 7)
+local exportedFunction = guess("local function u4() return 7 end; local api={Refresh=u4}; return api.Refresh()")
+equal(exportedFunction, "local function refresh() return 7 end; local api={Refresh=refresh}; return api.Refresh()")
+equal(assert(load(exportedFunction))(), 7)
+local assignedFunction = guess("local u4=function() return 8 end; local api={}; api.Refresh=u4; return api.Refresh()")
+equal(assignedFunction, "local refresh=function() return 8 end; local api={}; api.Refresh=refresh; return api.Refresh()")
+equal(assert(load(assignedFunction))(), 8)
+local captured = "return function(u1) local function f() return u1.Value end; do local u1=3; assert(u1==3) end; return f() end"
+local capturedOutput = guess(captured)
+equal(capturedOutput:find("return function(_p)", 1, true) ~= nil, true)
+equal(assert(load(capturedOutput))()({Value=12}), assert(load(captured))()({Value=12}))
+local colliding = guess("local _p=3; return function(u1) return u1.Value+_p end")
+equal(colliding:find("function(_p2)", 1, true) ~= nil, true)
+equal(assert(load(colliding))()({Value=12}), 15)
+local literal = apply('-- header\n--!strict\nlocal text="-- Line: 42"; local block=[=[-- upvalues: u1]=]; -- useful body comment\nreturn text,block', true, nil, true)
+equal(literal:find('--!strict', 1, true) == 1, true)
+equal(literal:find('"-- Line: 42"', 1, true) ~= nil, true)
+equal(literal:find('[=[-- upvalues: u1]=]', 1, true) ~= nil, true)
+equal(literal:find('-- useful body comment', 1, true) ~= nil, true)
+equal(apply("-- Decompilation failed", true, nil, true), "-- Decompilation failed")
+renameFixture("local u1: number; u1 = obj.Health; print(u1)", "local health: number; health = obj.Health; print(health)")
+renameFixture("return function(p1: {surfaceGui: SurfaceGui, count: number?}) return p1.surfaceGui end",
+    "return function(p1: {surfaceGui: SurfaceGui, count: number?}) return p1.surfaceGui end")
+-- Unsupported type expressions must leave every binding unchanged.
+renameFixture("local u1=obj.Health; local p1: typeof(u1)=u1; return p1", "local u1=obj.Health; local p1: typeof(u1)=u1; return p1")
 print(("Passed %d source formatter and name guessing checks"):format(checks))
