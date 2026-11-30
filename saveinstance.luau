@@ -4828,7 +4828,7 @@ end
 --- @field IsolateLocalPlayerCharacter boolean -- Save LocalPlayer.Character as a [Model] named `"LocalPlayer Character"`. This saves the character even when characters are normally skipped. ___Default:___ false
 --- @field IsolateStarterPlayer boolean -- Put [StarterPlayer]'s children under a top-level `"StarterPlayer"` Folder. The original service stays, but it is empty. ___Default:___ false
 --- @field SavePlayerCharacters boolean -- Save player characters instead of skipping them. This also saves objects with `Archivable = false`, so `IgnoreNotArchivable` is forced on. ___Default:___ false
---- @field NilInstances boolean -- Include objects that have no parent (they are not under `game`). This needs the executor function `getnilinstances`. When that function exists, it also turns on `SaveNotCreatable`. ___Default:___ false
+--- @field NilInstances boolean -- Always enabled, including model saves. Caller values and aliases cannot disable it. Includes parentless objects using the executor function `getnilinstances`; also turns on `SaveNotCreatable` when that function exists. ___Default:___ true
 --- @field ExtraInstances {Instance} -- A list of [Instance]s to add to the normal save. If `mode` is not a valid value, only these Instances (and `Object`, if set) are saved. Passing a list of Instances as an argument fills this list. ___Default:___ {}
 --- @field IgnoreList {Instance | string} | {[Instance | string]: boolean | {[string]: boolean}} -- Objects to skip. Use an [Instance] or a class name as a key to skip that object and its children. `ClassName = false` keeps the object but skips its children. `ClassName = {Name1, Name2}` skips objects with those names. You can also pass a list of Instances or class names. ___Default:___ {CoreGui, CorePackages, Packages = false}
 --- @field MaxDepth number -- Objects nested deeper than this are moved up under their ancestor at depth `MaxDepth`, so nothing is dropped, only the nesting is lost. This stops very deep hierarchies from overflowing the stack when Roblox Studio opens the file (binary saves opened at 1740 levels deep; XML saves crashed at 1750). Use `math.huge` to disable. ___Default:___ 1000
@@ -5008,7 +5008,7 @@ local function synsaveinstance(...)
 		MaxDepth = 1000,
 
 		ExtraInstances = {},
-		NilInstances = false,
+		NilInstances = true,
 		NilInstancesFixes = {},
 
 		SaveCacheInterval = 0x1600 * 10,
@@ -5233,7 +5233,8 @@ local function synsaveinstance(...)
 					finalValue = value
 				end
 
-				OPTIONS[option] = finalValue
+				-- NilInstances is mandatory, including case-insensitive and alias options.
+				OPTIONS[option] = option == "NilInstances" and true or finalValue
 				SaveInstanceOptions_valid[option] = true
 				return true
 			end
@@ -5597,7 +5598,6 @@ local function synsaveinstance(...)
 					"IsolateLocalPlayerCharacter",
 					"IsolatePlayers",
 					"IsolateStarterPlayer",
-					"NilInstances",
 				}
 			do
 				if SaveInstanceOptions_valid[key] == nil then
@@ -7293,6 +7293,8 @@ local function synsaveinstance(...)
 			local NilInstancesFixes = OPTIONS.NilInstancesFixes
 
 			for _, instance in global_container.getnilinstances() do
+                -- Exporter-owned terrain snapshots belong under TerrainData only.
+                if table.find(temporaryTerrainSnapshots, instance) then continue end
 				if instance:IsA("ServiceProvider") then -- ? game, UserSettings & GlobalSettings roots; their services (e.g. UserGameSettings) can't be parented elsewhere
 					instance = nil
 				else

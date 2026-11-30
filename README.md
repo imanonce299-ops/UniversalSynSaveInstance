@@ -24,6 +24,15 @@ of final chunk emission, so it does not remain on the initial 32-byte header.
 The label reserves enough width for these details. Uninterruptible engine calls
 can still pause updates until the call returns.
 
+## Nil instances
+
+`NilInstances` is always enabled, including model saves. `NilInstances = false`,
+case variations, and the `SaveNil` / `SaveNilInstances` aliases cannot disable it.
+Parentless objects are included in the `Nil Instances` container when the executor
+provides `getnilinstances`. This also enables the existing non-creatable-instance
+handling. Temporary terrain snapshots stay under `TerrainData` and are excluded
+from this second container.
+
 ## Luau source formatting
 
 Source formatting and inferred variable names are always enabled for binary and
