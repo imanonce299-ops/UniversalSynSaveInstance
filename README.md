@@ -363,3 +363,12 @@ The bag-module naming regression, including nested interpolation, runs with:
 ```powershell
 python tests/readable_names.py <path-to-luau.exe>
 ```
+
+The layout pass detects multiline conditional expressions before its block scan.
+Unsupported layout keeps the already renamed/comment-cleaned source without
+raising an unbalanced-stack exception. Unexpected formatter errors still produce
+a warning that includes the actual error reason and retain that processed source.
+
+```powershell
+python tests/formatter_resilience.py <path-to-luau.exe>
+```

@@ -123,7 +123,7 @@ for _, callback in ipairs({
 	equal(apply(original, callback, instance), original)
 end
 equal(apply("end", true), "end") -- Unbalanced input falls back safely.
-equal(warnings, 6)
+equal(warnings, 5) -- Unsupported block layout is a safe skip, not an exception.
 
 -- Exercise the actual source selection path, shared by XML and binary serialization.
 local sourceFor = assert(

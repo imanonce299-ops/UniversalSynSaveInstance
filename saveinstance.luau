@@ -1352,11 +1352,55 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 		return guessLuauVariableNames(source, lexemes, annotate, moduleName)
 	end
 
+	-- Layout uses a small block stack, not the full Luau grammar. Detect expression
+	-- conditionals across line boundaries before mistaking their then/else for blocks.
+	-- Name inference and comment cleanup have already run in formatScriptSource.
+	local expressionBeforeIf = {
+		["="] = true,
+		[","] = true,
+		["("] = true,
+		["["] = true,
+		["{"] = true,
+		["return"] = true,
+		["and"] = true,
+		["or"] = true,
+		["not"] = true,
+		["+"] = true,
+		["-"] = true,
+		["*"] = true,
+		["/"] = true,
+		["//"] = true,
+		["%"] = true,
+		["^"] = true,
+		[".."] = true,
+		["=="] = true,
+		["~="] = true,
+		["<"] = true,
+		[">"] = true,
+		["<="] = true,
+		[">="] = true,
+		["+="] = true,
+		["-="] = true,
+		["*="] = true,
+		["/="] = true,
+		["..="] = true,
+	}
+	local previousToken
+	for _, token in ipairs(lexemes) do
+		if token.text ~= "comment" then
+			if token.text == "if" and expressionBeforeIf[previousToken] then
+				return source
+			end
+			previousToken = token.text
+		end
+	end
+	local balanced = true
 	local stack = {}
 	local closing = { [")"] = "(", ["]"] = "[", ["}"] = "{" }
 	local function pop(expected)
 		if stack[#stack] ~= expected then
-			error("Unbalanced source")
+			balanced = false
+			return
 		end
 		table.remove(stack)
 	end
@@ -1377,12 +1421,15 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 				else
 					pop(closing[token])
 				end
+				if not balanced then
+					return source
+				end
 				if leading then
 					indent = math.max(0, indent - 1)
 				end
 			elseif token == "else" or token == "elseif" then
 				if stack[#stack] ~= "block" then
-					error("Unbalanced branch")
+					return source
 				end
 				if index == 1 then
 					indent = math.max(0, indent - 1)
@@ -1584,7 +1631,8 @@ local function formatScriptSource(source, formatter, instance, guessNames, annot
 	if ok and type(formatted) == "string" and (formatted ~= "" or source == "") then
 		return formatted
 	end
-	warn("UniversalSynSaveInstance: source formatting failed; keeping original source", instance)
+	local reason = not ok and tostring(formatted) or "formatter returned " .. type(formatted)
+	warn("UniversalSynSaveInstance: source formatting failed; keeping processed source", instance, reason)
 	return source
 end
 -- END SOURCE FORMATTER
