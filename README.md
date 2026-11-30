@@ -1,16 +1,28 @@
-# PLEASE USE https://github.com/luau/UniversalSynSaveInstance
+# UniversalSynSaveInstance
 
 # Loadstring
 
+The terrain and live progress changes are currently on the PR branch. This loader
+runs that branch directly; a loader pointing at `main` will use the old version
+until the PR is merged.
+
 ```lua
 local Params = {
- RepoURL = "https://raw.githubusercontent.com/imanonce299-ops/UniversalSynSaveInstance/main/",
+ RepoURL = "https://raw.githubusercontent.com/imanonce299-ops/UniversalSynSaveInstance/codex/luau-source-formatter/",
  SSI = "saveinstance",
 }
 local synsaveinstance = loadstring(game:HttpGet(Params.RepoURL .. Params.SSI .. ".luau", true), Params.SSI)()
 local Options = {} -- Documentation here https://luau.github.io/UniversalSynSaveInstance/api/SynSaveInstance
 synsaveinstance(Options)
 ```
+
+The status label shows the current stage (terrain copying/indexing/reading,
+instance collection, or property encoding). During encoding it reports the
+current property, processed value count, and actual bytes assembled so far.
+It refreshes during property reads and queued PROP construction, independently
+of final chunk emission, so it does not remain on the initial 32-byte header.
+The label reserves enough width for these details. Uninterruptible engine calls
+can still pause updates until the call returns.
 
 ## Luau source formatting
 
@@ -138,7 +150,7 @@ cannot include terrain that has never loaded or has streamed out. For complete
 place coverage, export where all terrain is available (for example, the server).
 The exporter never teleports players or guesses unobserved terrain.
 
-Terrain checks: `lua tests/terrain_export.lua`. The sparse index format references
+Terrain checks: `lua tests/terrain_export.lua`. Progress checks: `lua tests/save_progress.lua`. The sparse index format references
 [the independent SmoothGrid investigation](https://github.com/TamedTornado/RobloxToolchain/blob/master/docs/terrain-format.md);
 terrain API contracts follow [Roblox's Terrain documentation](https://create.roblox.com/docs/reference/engine/classes/Terrain).
 

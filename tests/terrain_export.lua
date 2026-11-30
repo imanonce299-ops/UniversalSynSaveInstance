@@ -154,9 +154,15 @@ local function readHidden(_, property)
 	return raw
 end
 local temporary = {}
+local progress = {}
 local source, sources, snapshot, issue, snapshotRaw = build(terrain, readHidden, yieldIfDue, function(copy)
 	temporary[#temporary + 1] = copy
+end, function(phase, detail)
+	progress[#progress + 1] = { phase = phase, detail = detail }
 end)
+equal(progress[1].phase, "Indexing terrain")
+equal(progress[#progress].phase, "Reading terrain")
+equal(progress[#progress].detail, "2/2 native chunks; 2 voxel blocks")
 equal(copies, 1)
 equal(reads, 2)
 equal(snapshot, native)

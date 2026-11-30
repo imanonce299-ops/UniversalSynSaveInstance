@@ -1090,8 +1090,9 @@ local function terrainUsesExpandedData(instance, readHidden)
     return true
 end
 
-local function buildTerrainExport(terrain, readHidden, yieldIfDue, onSnapshot)
+local function buildTerrainExport(terrain, readHidden, yieldIfDue, onSnapshot, onProgress)
 	local chunks, issues = {}, {}
+    onProgress = onProgress or function() end
 	local snapshot, snapshotVerified, snapshotRaw
 	local extents = terrain.MaxExtents
 	local copied, result = pcall(terrain.CopyRegion, terrain, extents)
@@ -1106,8 +1107,10 @@ local function buildTerrainExport(terrain, readHidden, yieldIfDue, onSnapshot)
 	else issues[#issues + 1] = "CopyRegion failed: " .. tostring(result) end
 	local complete, failure = pcall(function()
         assert(not terrainUsesExpandedData(terrain, readHidden), "Expanded terrain asset maps are not supported by this exporter")
+		onProgress("Indexing terrain", "reading chunk locations")
 		local regions = terrainChunkRegions(readHidden(terrain, "SmoothGrid"), yieldIfDue)
-		for _, native in ipairs(regions) do
+		for regionNumber, native in ipairs(regions) do
+            onProgress("Reading terrain", regionNumber .. "/" .. #regions .. " native chunks; " .. #chunks .. " voxel blocks")
 			local edge = native.edge
 			for x = 0, edge - 1, 16 do
 				for y = 0, edge - 1, 16 do
@@ -1119,6 +1122,7 @@ local function buildTerrainExport(terrain, readHidden, yieldIfDue, onSnapshot)
 						local channels = terrain:ReadVoxelChannels(region, 4, { "SolidMaterial", "SolidOccupancy", "LiquidOccupancy" })
 						local voxels = encodeTerrainVoxels(minimum, size, channels, yieldIfDue)
 						if voxels.count > 0 or voxels.liquid then chunks[#chunks + 1] = terrainVoxelSource(voxels) end
+                        onProgress("Reading terrain", regionNumber .. "/" .. #regions .. " native chunks; " .. #chunks .. " voxel blocks")
 					end
 				end
 			end
@@ -1139,6 +1143,40 @@ local function buildTerrainExport(terrain, readHidden, yieldIfDue, onSnapshot)
 	return source, chunks, snapshot, issue, snapshotRaw
 end
 -- END TERRAIN EXPORT
+
+
+-- BEGIN SAVE PROGRESS
+-- Refresh independently of file chunk emission: property encoding can take much
+-- longer than writing the initial 32-byte binary header.
+local function createSaveProgress(clock, render, yieldFrame, getBytes, yieldInterval)
+	local progress = { phase = "Preparing", detail = "", values = 0 }
+	local lastRender, lastYield = -math.huge, clock()
+	yieldInterval = yieldInterval or 0.1
+	function progress:Refresh(force)
+		local now = clock()
+		if force or now - lastRender >= 0.25 then
+			lastRender = now
+			render(self, getBytes())
+		end
+		if now - lastYield >= yieldInterval then
+			yieldFrame()
+			lastYield = clock()
+		end
+	end
+	function progress:SetPhase(phase, detail, force)
+		self.phase, self.detail = phase, detail or ""
+		self:Refresh(force)
+	end
+	function progress:Step(detail)
+		self.values = self.values + 1
+		if detail then
+			self.detail = detail
+		end
+		self:Refresh(false)
+	end
+	return progress
+end
+-- END SAVE PROGRESS
 
 
 local GLOBAL_ENV = getgenv and getgenv() or _G or shared
@@ -5742,25 +5780,28 @@ local function synsaveinstance(...)
 		return Size
 	end
 
-	local lastYield = os.clock()
 	local function yieldFrame()
 		pcall(task.wait) -- ? Needed for at least 1fps (status text) and resets the watchdog (RenderStepped:Wait doesn't); pcall due to "thread cannot be yielded"
-		lastYield = os.clock()
 	end
 
 	local function ensureTextRendered()
 		service.RunService.PreRender:Wait() -- start of next frame, right before it draws
 		service.RunService.Heartbeat:Wait() -- end of that same frame, after it was drawn
-		lastYield = os.clock()
 	end
 
-	local function yieldIfDue() -- ? Watchdog kills scripts that run >30s without yielding
-		if os.clock() - lastYield > 10 then
-			yieldFrame()
-		end
-	end
-
-	local IsLoading, LoadingText, LoadingThread = false
+    local IsLoading, LoadingText, LoadingThread = false
+    local saveProgress = createSaveProgress(os.clock, function(progress)
+        if StatusText and not IsLoading then
+            local label = progress.phase .. (progress.detail ~= "" and ": " .. progress.detail or "")
+            if progress.phase == "Encoding binary" or progress.phase == "Encoding XML" then
+                label = label .. " | " .. progress.values .. " values | Size: " .. get_size_format()
+            end
+            StatusText.Text = label
+        end
+    end, yieldFrame, function() return totalsize end, OPTIONS.ShowStatus and 0.1 or 10)
+    local function yieldIfDue()
+        saveProgress:Refresh(false)
+    end
 
 	local function ensureSpinner()
 		if LoadingThread then
@@ -6642,13 +6683,16 @@ local function synsaveinstance(...)
 	end
 
 	local function emitBinary(ctx)
+        saveProgress:SetPhase("Encoding binary", "", true)
 		local function readAll(objs, prop)
+            saveProgress.detail = objs[1].ClassName .. "." .. prop.Name
 			local n = #objs
 			local vals = table.create(n)
 
 			for i = 1, n do
 				yieldIfDue()
 				local raw = readProperty(objs[i], prop)
+                saveProgress:Step()
 				if raw == __BREAK then
 					return nil, i
 				end
@@ -6703,12 +6747,13 @@ local function synsaveinstance(...)
 		local function emit(chunk)
 			chunks[#chunks + 1] = chunk
 			totalsize += chunk.len + (chunk.str and #chunk.str or chunk.tailLen or 0)
+                    saveProgress:Refresh(false)
 
 			if StatusText then
 				local now = os.clock()
 				if now - lastStatus > 1 then
 					lastStatus = now
-					StatusText.Text = "Saving.. Size: " .. get_size_format()
+					saveProgress:Refresh(true)
 					yieldFrame()
 				end
 			end
@@ -6786,11 +6831,13 @@ local function synsaveinstance(...)
 							value = value() -- Deferred Source (README): resolved at encode time
 						end
 						buf:writeLenString(value or "")
+                        saveProgress:Step(entry.class .. "." .. propName)
 					end
 
 					local chunk = buildChunk("PROP", buf, not isSource and compress or nil) -- ! Assumes README is the only one that uses .Source, expect anything that does to be uncompressed
 					propChunks[#propChunks + 1] = chunk
 					totalsize += chunk.len + (chunk.str and #chunk.str or chunk.tailLen or 0)
+                    saveProgress:Refresh(false)
 				end
 			elseif not skipProps then
 				for _, prop in GetInheritedProps(entry.propClass) do
@@ -6849,6 +6896,7 @@ local function synsaveinstance(...)
 						local chunk = buildChunk("PROP", propBuf, compress)
 						propChunks[#propChunks + 1] = chunk
 						totalsize += chunk.len + (chunk.str and #chunk.str or chunk.tailLen or 0)
+                    saveProgress:Refresh(false)
 					else
 						warn("UNSUPPORTED BINARY TYPE (OPEN A GITHUB ISSUE): ", propName, binaryType)
 					end
@@ -6887,6 +6935,7 @@ local function synsaveinstance(...)
 			table.insert(chunks, sstrSlot, chunk)
 
 			totalsize += chunk.len + (chunk.str and #chunk.str or chunk.tailLen or 0)
+                    saveProgress:Refresh(false)
 		end
 
 		if #propChunks > 0 then
@@ -6944,6 +6993,7 @@ local function synsaveinstance(...)
 	end
 
 	local function emitXML(ctx)
+        saveProgress:SetPhase("Encoding XML", "", true)
 		local chunks = table.create(1)
 		local savebuffer, savebuffer_size = {}, 1
 		local header = '<roblox version="4">'
@@ -6974,7 +7024,7 @@ local function synsaveinstance(...)
 			savebuffer_size = 1
 
 			if StatusText then
-				StatusText.Text = "Saving.. Size: " .. get_size_format()
+				saveProgress:Refresh(true)
 			end
 
 			yieldFrame()
@@ -7045,6 +7095,7 @@ local function synsaveinstance(...)
 						local raw
 
 						raw = readProperty(instance, Property)
+                        saveProgress:Step(instance.ClassName .. "." .. PropertyName)
 						if raw == __BREAK then
 							continue
 						end
@@ -7177,6 +7228,8 @@ local function synsaveinstance(...)
 		SaveNotCreatableWillBeEnabled = SaveNotCreatable
 
         if OPTIONS.SaveTerrainData then
+            saveProgress:SetPhase("Copying all terrain", "native snapshot", true)
+            if StatusText then yieldFrame() end
             local terrain = workspace:FindFirstChildOfClass("Terrain")
             if terrain then
                 local function readTerrainBytes(instance, property)
@@ -7187,6 +7240,8 @@ local function synsaveinstance(...)
                 end
                 local source, chunks, snapshot, issue, snapshotRaw = buildTerrainExport(terrain, readTerrainBytes, yieldIfDue, function(copy)
                     temporaryTerrainSnapshots[#temporaryTerrainSnapshots + 1] = copy
+                end, function(phase, detail)
+                    saveProgress:SetPhase(phase, detail, false)
                 end)
                 local children = {}
                 if snapshot then
@@ -7202,6 +7257,7 @@ local function synsaveinstance(...)
                     children[#children + 1] = node
                 end
                 register_extra("TerrainData", children, false, "ModuleScript", source)
+                saveProgress:SetPhase("TerrainData ready", tostring(#chunks) .. " voxel blocks" .. (issue and " (see Output for details)" or ""), true)
                 if issue then warn("UniversalSynSaveInstance terrain export: " .. issue) end
             end
         end
@@ -7461,6 +7517,7 @@ local function synsaveinstance(...)
 			end
 		end
 
+		saveProgress:SetPhase("Collecting instances", "", true)
 		local ctx = collect(allRoots)
 
 		-- collect filtered and deduped; recover each extra's surviving roots.
@@ -7728,7 +7785,7 @@ local function synsaveinstance(...)
 		StatusText.Font = Enum.Font.Code
 		StatusText.AnchorPoint = Vector2.new(1)
 		StatusText.Position = UDim2.new(1)
-		StatusText.Size = UDim2.new(0.3, 0, 0, 20)
+		StatusText.Size = UDim2.new(0.95, 0, 0, 20)
 
 		StatusText.TextColor3 = Color3.new(1, 1, 1)
 		StatusText.TextScaled = true
