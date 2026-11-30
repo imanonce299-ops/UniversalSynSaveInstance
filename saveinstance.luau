@@ -869,6 +869,278 @@ end
 -- END SOURCE FORMATTER
 
 
+-- BEGIN TERRAIN EXPORT
+-- SmoothGrid v1 layout references: RobloxAPI/spec#7 and
+-- https://github.com/TamedTornado/RobloxToolchain/blob/master/docs/terrain-format.md
+-- Only the sparse index is interpreted; public APIs supply the voxel channels.
+local function terrainChunkRegions(raw, yieldIfDue)
+	assert(type(raw) == "string" and #raw >= 2, "Terrain SmoothGrid is unavailable or empty")
+	assert(string.byte(raw, 1) == 1, "Unsupported SmoothGrid version; native snapshot only")
+	local exponent = string.byte(raw, 2)
+	assert(exponent <= 8, "Unsupported terrain chunk exponent")
+	local edge, cursor = 2 ^ exponent, 3
+	local previous, seen, regions = { 0, 0, 0 }, {}, {}
+	local function byte()
+		local value = assert(string.byte(raw, cursor), "Truncated terrain data")
+		cursor = cursor + 1
+		return value
+	end
+	while cursor <= #raw do
+		yieldIfDue()
+		local delta = { 0, 0, 0 }
+		for _, power in ipairs({ 16777216, 65536, 256, 1 }) do
+			for axis = 1, 3 do delta[axis] = delta[axis] + byte() * power end
+		end
+		local coordinate = {}
+		for axis = 1, 3 do
+			local value = (previous[axis] + delta[axis]) % 4294967296
+			coordinate[axis] = value >= 2147483648 and value - 4294967296 or value
+		end
+		local key = table.concat(coordinate, ",")
+		assert(not seen[key], "Duplicate terrain chunk")
+		seen[key], previous = true, coordinate
+		local cells = 0
+		while cells < edge ^ 3 do
+			yieldIfDue()
+			local header = byte()
+			if math.floor(header / 64) % 2 == 1 then byte() end
+			local run = 1
+			if header >= 128 then
+				run = byte() + 1
+				if run == 1 then byte() end
+			end
+			cells = cells + run
+			assert(cells <= edge ^ 3, "Terrain run exceeds chunk")
+		end
+		regions[#regions + 1] = { min = coordinate, edge = edge }
+	end
+	table.sort(regions, function(a, b)
+		for axis = 1, 3 do
+			if a.min[axis] ~= b.min[axis] then return a.min[axis] < b.min[axis] end
+		end
+		return false
+	end)
+	return regions
+end
+
+local function terrainRLE(values)
+	local tokens, previous, run = {}, nil, 0
+	local function flush()
+		if previous ~= nil then
+			tokens[#tokens + 1] = tostring(previous) .. (run > 1 and "x" .. run or "")
+		end
+	end
+	for _, value in ipairs(values) do
+		if value == previous then run = run + 1
+		else flush(); previous, run = value, 1 end
+	end
+	flush()
+	return table.concat(tokens, ",")
+end
+
+local function encodeTerrainVoxels(minimum, size, channels, yieldIfDue)
+	local voxels = { min = minimum, size = size, materials = {}, count = 0, sum = 0, slices = {}, sequence = {} }
+	local liquid = { count = 0, sum = 0, slices = {}, sequence = {} }
+	local palette, solidSlices, liquidSlices = {}, {}, {}
+	local function occupancyByte(value)
+		assert(type(value) == "number" and value >= 0 and value <= 1, "Invalid terrain occupancy")
+		return value == 0 and 0 or math.max(1, math.floor(value * 255 + 0.5))
+	end
+	local function addSlice(stream, cache, values)
+		local encoded = terrainRLE(values)
+		local index = cache[encoded]
+		if not index then
+			index = #stream.slices + 1
+			cache[encoded], stream.slices[index] = index, encoded
+		end
+		stream.sequence[#stream.sequence + 1] = index
+	end
+	for x = 1, size.X do
+		yieldIfDue()
+		local solids, liquids = {}, {}
+		for y = 1, size.Y do
+			for z = 1, size.Z do
+				local material = channels.SolidMaterial[x][y][z]
+				local solid = occupancyByte(channels.SolidOccupancy[x][y][z])
+				local water = occupancyByte(channels.LiquidOccupancy[x][y][z])
+				local packed = 0
+				if material.Name ~= "Air" and solid > 0 then
+					local index = palette[material.Name]
+					if not index then
+						index = #voxels.materials + 1
+						palette[material.Name], voxels.materials[index] = index, material.Name
+					end
+					packed = (index - 1) * 256 + solid
+					voxels.count, voxels.sum = voxels.count + 1, voxels.sum + solid
+				end
+				if water > 0 then liquid.count, liquid.sum = liquid.count + 1, liquid.sum + water end
+				solids[#solids + 1], liquids[#liquids + 1] = packed, water
+			end
+		end
+		addSlice(voxels, solidSlices, solids)
+		addSlice(liquid, liquidSlices, liquids)
+	end
+	if liquid.count > 0 then voxels.liquid = liquid end
+	return voxels
+end
+
+local function terrainArraySource(values, quoted)
+	local items = {}
+	for index, value in ipairs(values) do items[index] = quoted and string.format("%q", value) or tostring(value) end
+	return "{ " .. table.concat(items, ", ") .. " }"
+end
+
+local function terrainVoxelSource(voxels)
+	local function streamSource(stream, prefix)
+		local lines = {
+			prefix .. "count = " .. stream.count .. ",",
+			prefix .. "sum = " .. stream.sum .. ",",
+			prefix .. "slices = {",
+		}
+		for _, slice in ipairs(stream.slices) do lines[#lines + 1] = prefix .. "\t" .. string.format("%q", slice) .. "," end
+		lines[#lines + 1] = prefix .. "},"
+		lines[#lines + 1] = prefix .. "sequence = " .. terrainArraySource(stream.sequence) .. ","
+		return table.concat(lines, "\n")
+	end
+	local function vectorSource(vector)
+		return string.format("Vector3.new(%d, %d, %d)", vector.X, vector.Y, vector.Z)
+	end
+	local source = "return {\n\tvoxels = {\n"
+		.. "\t\tmin = " .. vectorSource(voxels.min) .. ",\n"
+		.. "\t\tsize = " .. vectorSource(voxels.size) .. ",\n"
+		.. "\t\tmaterials = " .. terrainArraySource(voxels.materials, true) .. ",\n"
+		.. streamSource(voxels, "\t\t") .. "\n"
+	if voxels.liquid then source = source .. "\t\tliquid = {\n" .. streamSource(voxels.liquid, "\t\t\t") .. "\n\t\t},\n" end
+	return source .. "\t},\n}\n"
+end
+
+local TERRAIN_MODULE_BODY = [==[
+-- All positions/sizes are voxel cells; multiply by resolution (4) for studs.
+-- Each X slice is Y-major, Z-minor. N x R means value N repeated R times.
+-- Solid value 0 is Air; otherwise floor(N/256)+1 selects materials,
+-- and N%256 is occupancy on a 0..255 scale. Water has its own occupancy stream.
+local data = { resolution = 4, formatVersion = 1, metadata = METADATA }
+for _, child in ipairs(script:GetChildren()) do
+	if child:IsA("ModuleScript") then data[child.Name] = require(child) end
+end
+
+function data.Restore(terrain)
+	assert(data.metadata.nativeSnapshotVerified, data.metadata.issue or "Native snapshot could not be verified")
+	local snapshot = assert(script:FindFirstChild("NativeTerrain"), "NativeTerrain snapshot is missing")
+	terrain = terrain or workspace.Terrain
+	terrain:PasteRegion(snapshot, Vector3int16.new(ORIGIN), true)
+end
+
+function data.DecodeChunk(name)
+	local voxels = assert(data[name], "Unknown terrain chunk").voxels
+	local size = voxels.size
+	local function expand(stream, x)
+		local result = {}
+		local slice = assert(stream.slices[stream.sequence[x]], "Missing terrain slice")
+		for token in string.gmatch(slice, "[^,]+") do
+			local value, repeats = string.match(token, "^(%d+)x(%d+)$")
+			if not value then value, repeats = string.match(token, "^(%d+)$"), "1" end
+			value, repeats = assert(tonumber(value), "Invalid RLE"), tonumber(repeats)
+			assert(repeats > 0 and #result + repeats <= size.Y * size.Z, "Invalid RLE length")
+			for _ = 1, repeats do result[#result + 1] = value end
+		end
+		assert(#result == size.Y * size.Z, "Incomplete terrain slice")
+		return result
+	end
+	local channels = { SolidMaterial = {}, SolidOccupancy = {}, LiquidOccupancy = {} }
+	local count, sum, liquidCount, liquidSum = 0, 0, 0, 0
+	for x = 1, size.X do
+		local solid, liquid = expand(voxels, x), voxels.liquid and expand(voxels.liquid, x)
+		channels.SolidMaterial[x], channels.SolidOccupancy[x], channels.LiquidOccupancy[x] = {}, {}, {}
+		for y = 1, size.Y do
+			channels.SolidMaterial[x][y], channels.SolidOccupancy[x][y], channels.LiquidOccupancy[x][y] = {}, {}, {}
+			for z = 1, size.Z do
+				local index = (y - 1) * size.Z + z
+				local packed = solid[index]
+                if packed > 0 then
+                    assert(packed % 256 > 0, "Invalid solid occupancy")
+                    count, sum = count + 1, sum + packed % 256
+                end
+                if liquid and liquid[index] > 0 then
+                    assert(liquid[index] <= 255, "Invalid liquid occupancy")
+                    liquidCount, liquidSum = liquidCount + 1, liquidSum + liquid[index]
+                end
+				channels.SolidMaterial[x][y][z] = packed == 0 and Enum.Material.Air
+					or assert(Enum.Material[voxels.materials[math.floor(packed / 256) + 1]], "Unknown material")
+				channels.SolidOccupancy[x][y][z] = packed % 256 / 255
+				channels.LiquidOccupancy[x][y][z] = liquid and liquid[index] / 255 or 0
+			end
+		end
+	end
+    assert(count == voxels.count and sum == voxels.sum, "Terrain solid checksum mismatch")
+    if voxels.liquid then
+        assert(liquidCount == voxels.liquid.count and liquidSum == voxels.liquid.sum, "Terrain liquid checksum mismatch")
+    end
+	local region = Region3.new(voxels.min * 4, (voxels.min + size) * 4)
+	return region, channels
+end
+return data
+]==]
+
+local function terrainUsesExpandedData(instance, readHidden)
+    local ok, value = pcall(readHidden, instance, "VoxelGridAssetContentMap")
+    if not ok or value == nil then return false end
+    if type(value) == "table" then return next(value) ~= nil end
+    if type(value) == "string" then return #value > 0 end
+    return true
+end
+
+local function buildTerrainExport(terrain, readHidden, yieldIfDue, onSnapshot)
+	local chunks, issues = {}, {}
+	local snapshot, snapshotVerified, snapshotRaw
+	local extents = terrain.MaxExtents
+	local copied, result = pcall(terrain.CopyRegion, terrain, extents)
+	if copied then
+		snapshot = result
+		onSnapshot(snapshot)
+		local ok, raw = pcall(readHidden, snapshot, "SmoothGrid")
+		snapshotVerified = ok and type(raw) == "string" and #raw >= 2
+            and not terrainUsesExpandedData(snapshot, readHidden)
+        if snapshotVerified then snapshotRaw = raw end
+		if not snapshotVerified then issues[#issues + 1] = "Native snapshot voxel bytes could not be verified" end
+	else issues[#issues + 1] = "CopyRegion failed: " .. tostring(result) end
+	local complete, failure = pcall(function()
+        assert(not terrainUsesExpandedData(terrain, readHidden), "Expanded terrain asset maps are not supported by this exporter")
+		local regions = terrainChunkRegions(readHidden(terrain, "SmoothGrid"), yieldIfDue)
+		for _, native in ipairs(regions) do
+			local edge = native.edge
+			for x = 0, edge - 1, 16 do
+				for y = 0, edge - 1, 16 do
+					for z = 0, edge - 1, 16 do
+						yieldIfDue()
+						local minimum = Vector3.new(native.min[1] * edge + x, native.min[2] * edge + y, native.min[3] * edge + z)
+						local size = Vector3.new(math.min(16, edge - x), math.min(16, edge - y), math.min(16, edge - z))
+						local region = Region3.new(minimum * 4, (minimum + size) * 4)
+						local channels = terrain:ReadVoxelChannels(region, 4, { "SolidMaterial", "SolidOccupancy", "LiquidOccupancy" })
+						local voxels = encodeTerrainVoxels(minimum, size, channels, yieldIfDue)
+						if voxels.count > 0 or voxels.liquid then chunks[#chunks + 1] = terrainVoxelSource(voxels) end
+					end
+				end
+			end
+		end
+	end)
+	if not complete then
+		-- Never present an arbitrary prefix as a complete terrain-data export.
+		chunks = {}
+		issues[#issues + 1] = "Voxel tables unavailable: " .. tostring(failure)
+	end
+	local issue = #issues > 0 and table.concat(issues, "; ") or nil
+	local metadata = "{ chunkDataComplete = " .. tostring(complete)
+		.. ", chunkCount = " .. #chunks .. ", nativeSnapshotVerified = " .. tostring(snapshotVerified == true)
+		.. ", coverage = 'terrain available to this process', occupancyScale = 255, issue = "
+		.. (issue and string.format("%q", issue) or "nil") .. " }"
+	local source = string.gsub(TERRAIN_MODULE_BODY, "METADATA", function() return metadata end)
+	source = string.gsub(source, "ORIGIN", function() return string.format("%d, %d, %d", extents.Min.X, extents.Min.Y, extents.Min.Z) end)
+	return source, chunks, snapshot, issue, snapshotRaw
+end
+-- END TERRAIN EXPORT
+
+
 local GLOBAL_ENV = getgenv and getgenv() or _G or shared
 
 -- * Single shared-env entry point: caches expensive per-session state (place name, decompile cache, ...)
@@ -4500,6 +4772,7 @@ end
 --- @field Object Instance | false -- Save this [Instance] instead of the whole place. The script saves a model if you do not set `IsModel = false`. If you pass `game`, it saves the place and uses `full` mode. You must pass an [Instance], not a name. ___Default:___ false
 --- @field IsModel boolean -- Save a model (`.rbxm`/`.rbxmx`) instead of a place (`.rbxl`/`.rbxlx`). `Object` turns this on unless you set it yourself. Passing a list of Instances as an argument also turns it on. ___Default:___ false
 --- @field ShowStatus boolean -- Show a status label on the screen. It shows the size while saving, then the final size and time. ___Default:___ true
+--- @field SaveTerrainData boolean -- Add a TerrainData ModuleScript containing a full native terrain snapshot and chunked voxel tables when SmoothGrid v1 can be read. Captures terrain available to this process; streaming may limit clients. No map bounds are needed. Reports unavailable data in module metadata. ___Default:___ true
 --- @field ReadMe boolean -- Add a README script to the save. It contains save details (place ID, date, time, platform, executor, recovered scripts, warnings) and tips. ___Default:___ true
 --- @field Decompile boolean -- Turn the compiled script back into source code (decompile). This replaces the `Source` of each [LuaSourceContainer] with decompiled code. If this is off, `Source` says decompiling is disabled. ___Default:___ true
 --- @field SaveBytecode boolean -- If the executor supports `getscriptbytecode`, add the compiled script data (bytecode) to `Source` as a comment. You can decompile it later. This respects `DecompileIgnore`. ___Default:___ false
@@ -4709,6 +4982,7 @@ local function synsaveinstance(...)
 		AntiIdle = true,
 		Anonymous = false,
 		ReadMe = true,
+		SaveTerrainData = true,
 		FilePath = false,
 		AvoidFileOverwrite = true,
 		Object = false,
@@ -6328,6 +6602,7 @@ local function synsaveinstance(...)
 		return ctx
 	end
 
+	local temporaryTerrainSnapshots = {}
 	local pendingExtras = {}
 
 	local function register_extra(name, instanceOrTable, saveProps, customClassName, source)
@@ -6901,6 +7176,36 @@ local function synsaveinstance(...)
 			or false
 		SaveNotCreatableWillBeEnabled = SaveNotCreatable
 
+        if OPTIONS.SaveTerrainData then
+            local terrain = workspace:FindFirstChildOfClass("Terrain")
+            if terrain then
+                local function readTerrainBytes(instance, property)
+                    local ok, value = pcall(index, instance, property)
+                    if ok and value ~= nil then return value end
+                    assert(gethiddenproperty, "Executor cannot read hidden terrain voxel data")
+                    return gethiddenproperty(instance, property)
+                end
+                local source, chunks, snapshot, issue, snapshotRaw = buildTerrainExport(terrain, readTerrainBytes, yieldIfDue, function(copy)
+                    temporaryTerrainSnapshots[#temporaryTerrainSnapshots + 1] = copy
+                end)
+                local children = {}
+                if snapshot then
+                    InstancesOverrides[snapshot] = { __ClassName = "TerrainRegion", Properties = { Name = "NativeTerrain", SmoothGrid = snapshotRaw } }
+                    children[#children + 1] = snapshot
+                end
+                for number, chunkSource in ipairs(chunks) do
+                    local node = {}
+                    InstancesOverrides[node] = {
+                        __ClassName = "ModuleScript", __Virtual = "ModuleScript", __Children = {},
+                        Properties = { Name = "chunk" .. number, Source = chunkSource },
+                    }
+                    children[#children + 1] = node
+                end
+                register_extra("TerrainData", children, false, "ModuleScript", source)
+                if issue then warn("UniversalSynSaveInstance terrain export: " .. issue) end
+            end
+        end
+
 		-- Register extras BEFORE collecting: they set InstancesOverrides, which
 		-- collect reads to decide tag/class/saveSpecific.
 		if IsolateLocalPlayer or IsolateLocalPlayerCharacter then
@@ -7295,6 +7600,8 @@ local function synsaveinstance(...)
 		table.insert(Connections, event:Connect(func))
 	end
 	local function Cleanup(aborted)
+        for _, snapshot in ipairs(temporaryTerrainSnapshots) do pcall(snapshot.Destroy, snapshot) end
+        table.clear(temporaryTerrainSnapshots)
 		for _, connection in Connections do
 			connection:Disconnect()
 		end

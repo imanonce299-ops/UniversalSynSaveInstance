@@ -81,6 +81,67 @@ lua tests/source_formatter.lua
 
 
 
+## Terrain data ModuleScript
+
+Every save includes a `TerrainData` ModuleScript by default, in both XML and
+binary output. The exporter copies `workspace.Terrain.MaxExtents`, so it needs
+no guessed map bounds and does not crop terrain to nearby parts. Set
+`SaveTerrainData = false` to skip this additional export.
+
+The module contains a `NativeTerrain` snapshot and small child ModuleScripts
+named `chunk1`, `chunk2`, etc. Requiring the parent exposes the example structure:
+
+```lua
+local module = game:FindFirstChild("TerrainData", true)
+local terrainData = require(module)
+local voxels = terrainData.chunk1 and terrainData.chunk1.voxels
+-- voxels.min, voxels.size, voxels.materials, voxels.count, voxels.sum,
+-- voxels.slices, voxels.sequence
+print(terrainData.metadata)
+```
+
+`min` and `size` are **cell coordinates**, with four studs per cell. Each entry
+in `sequence` selects one reusable X slice; cells within a slice advance through
+Z, then Y. `0x345` means 345 zero values, not hexadecimal. A nonzero packed value
+uses `(materialIndex - 1) * 256 + occupancyByte`; `materials` contains base material
+names and occupancy is quantized to 0–255. `count` is the number of occupied solid
+cells and `sum` is the sum of their occupancy bytes. Water uses a separate
+`voxels.liquid` stream with its own slices, sequence, count, and sum, preserving
+water alongside partially occupied solids. Empty blocks are omitted.
+
+To decode one table for the public voxel API:
+
+```lua
+local region, channels = terrainData.DecodeChunk("chunk1")
+-- Explicitly apply this one chunk if desired:
+-- workspace.Terrain:WriteVoxelChannels(region, 4, channels)
+```
+
+`terrainData.Restore(workspace.Terrain)` explicitly pastes the full native snapshot
+at its original location, including empty cells. **It overwrites terrain across
+the original full extents.** Merely requiring the module does not change terrain.
+The native snapshot keeps its original voxel bytes without the tables' occupancy
+quantization; the tables use base material names rather than custom slot indices.
+
+Automatic table discovery currently requires executor access to the hidden
+`SmoothGrid` property and its version-one sparse chunk format. The snapshot is
+captured independently. Expanded terrain asset maps are not yet supported by this
+exporter. Unsupported formats or failed reads set
+`metadata.chunkDataComplete = false`, leave no misleading partial chunk tables,
+and record `metadata.issue`. `metadata.nativeSnapshotVerified` separately reports
+whether the native snapshot's voxel bytes could be read for serialization;
+`Restore` refuses an unverified snapshot. Check both status fields instead of
+assuming an empty chunk table means the world has no terrain.
+
+Only terrain available to the running process can be captured. A streaming client
+cannot include terrain that has never loaded or has streamed out. For complete
+place coverage, export where all terrain is available (for example, the server).
+The exporter never teleports players or guesses unobserved terrain.
+
+Terrain checks: `lua tests/terrain_export.lua`. The sparse index format references
+[the independent SmoothGrid investigation](https://github.com/TamedTornado/RobloxToolchain/blob/master/docs/terrain-format.md);
+terrain API contracts follow [Roblox's Terrain documentation](https://create.roblox.com/docs/reference/engine/classes/Terrain).
+
 # 💖 Support Us & Our Work
 
 <a href='https://ko-fi.com/M4M1JNH5G' target='_blank'><img height='36' style='border:0px;height:36px;' src='https://storage.ko-fi.com/cdn/kofi2.png?v=3' border='0' alt='Buy Me a Coffee at ko-fi.com' title='KO-FI' /></a>
