@@ -140,8 +140,10 @@ print(x)
 Formatting preserves token spelling, literal contents, Luau directives, and CRLF
 line endings. Name guessing only replaces resolved variable identifiers. Semicolons stay in place to preserve statement boundaries. This is
 not a full parser: it does not wrap long expressions or expand every form of
-minified code. Layout remains conservative for backtick interpolation and unbalanced blocks;
-name inference now parses interpolation expressions, and comment cleanup is a separate pass.
+minified code. Interpolated strings keep their literal bytes while surrounding code receives
+spacing and indentation. Conditional expressions are protected spans during layout
+instead of causing the whole script to skip formatting. Their internal structure
+is retained; malformed or unrecognized block structure still falls back safely.
 
 ### Guessed variable names
 
@@ -364,10 +366,11 @@ The bag-module naming regression, including nested interpolation, runs with:
 python tests/readable_names.py <path-to-luau.exe>
 ```
 
-The layout pass detects multiline conditional expressions before its block scan.
-Unsupported layout keeps the already renamed/comment-cleaned source without
-raising an unbalanced-stack exception. Unexpected formatter errors still produce
-a warning that includes the actual error reason and retain that processed source.
+The layout pass identifies complete multiline conditional-expression ranges before
+its block scan. It formats surrounding code while protecting those expressions,
+including when they contain nested templates or functions. Native tests assert
+that layout actually changes the input, not merely that it avoids warnings.
+Unexpected formatter errors include the actual reason and retain processed source.
 
 ```powershell
 python tests/formatter_resilience.py <path-to-luau.exe>

@@ -57,13 +57,16 @@ for index,sample in ipairs(fixtures) do
     local before=#warnings
     local output=formatScriptSource(sample,true,nil,true)
     check(#warnings==before,"unexpected warning: "..index.." "..tostring(warnings[#warnings]))
+    local processed=formatScriptSource(sample,false,nil,true)
+    check(output~=processed,"layout was skipped: "..index)
+    check(string.find(output,"\n\t",1,true)~=nil,"body was not indented: "..index)
     local exported=assert(loadstring(output))()
     for _,context in ipairs({{Ready=true,Other=true,Value=5},{Ready=true,Other=false,Value=7},{Ready=false,Other=false,Value=9}}) do
         check(exported(context)==original(context),"behavior changed: "..index)
     end
     check(formatScriptSource(output,true,nil,true)==output,"not idempotent: "..index)
 end
--- The name pass still works even when the layout pass declines a multiline expression.
+-- Name inference remains intact while conditional expressions are protected during layout.
 local output=formatScriptSource(fixtures[1],true,nil,true)
 check(string.find(output,"function(_p)",1,true)~=nil,"context rename lost")
 check(not string.find(output,"v7",1,true),"local rename lost")

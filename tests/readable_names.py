@@ -13,6 +13,8 @@ local output=formatScriptSource(original,true,{Name="BagMenu"},true)
 for _,name in ipairs({"_p","yellowColor","purpleColor","darkPurpleColor","usableItems","bagMenu","iconId","itemIcon","partyMember","partySlot","hpbar","selectionGui","inputObject","guiObject","position"}) do
     check(string.find(output,name,1,true)~=nil,"missing semantic name: "..name.."\n"..output)
 end
+check(output~=formatScriptSource(original,false,{Name="BagMenu"},true),"bag module layout was skipped")
+check(string.find(output,"\n\tlocal",1,true)~=nil,"bag module body not indented")
 check(not string.match(output,"[uvp]%d+"),"generated binding survived\n"..output)
 check(not string.find(output,"_ret",1,true),"generated call-return name survived")
 check(string.find(output,"function bagMenu.getItemIcon",1,true)~=nil,"public method key changed")

@@ -149,7 +149,7 @@ local function renameFactoryContext(source, lexemes)
 	return renamed
 end
 
-local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
+local function guessLuauVariableNames(source, lexemes, annotate, moduleName, layoutCandidates)
 	local tokens, occupied, bindings = {}, { self = true, _ENV = true }, {}
 	local keywords = {}
 	for word in
@@ -210,6 +210,7 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 		end
 	end
 	local cursor, scope = 1, { names = {} }
+	local conditionalRanges = {}
 	local function peek(offset)
 		return tokens[cursor + (offset or 0)]
 	end
@@ -496,6 +497,8 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 			take("else")
 			branch = expression()
 			value = { hint = branch.hint == hint and hint or nil }
+			conditionalRanges[#conditionalRanges + 1] =
+				{ start = token.start, finish = tokens[cursor - 1].finish, line = token.line }
 		elseif accept("(") then
 			value = expression()
 			take(")")
@@ -877,6 +880,15 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 			assert(cursor > before, "Parser made no progress")
 		end
 	end
+	if layoutCandidates then
+		for index, token in ipairs(tokens) do
+			if layoutCandidates[token.start] then
+				cursor, scope = index, { names = {} }
+				pcall(expression) -- Only completed conditional ranges are recorded.
+			end
+		end
+		return source, conditionalRanges
+	end
 	local ok = pcall(function()
 		block()
 		assert(not peek(), "Unclosed block")
@@ -1228,14 +1240,11 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 		local char = string.sub(source, position, position)
 		local pair = string.sub(source, position, position + 1)
 		if char == "`" then
-			if not cleanComments and not guessNames then
-				return source
-			end
 			local finish = skipTemplate(position)
 			if not finish then
 				return source
 			end
-			consume(finish, true)
+			consume(finish, true, not guessNames and "literal" or nil)
 		elseif pair == "--" or char == "[" and longBracket(position) ~= nil then
 			local start = pair == "--" and position + 2 or position
 			local equals = longBracket(start)
@@ -1385,15 +1394,67 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 		["/="] = true,
 		["..="] = true,
 	}
-	local previousToken
+	local previousToken, candidates = nil, {}
 	for _, token in ipairs(lexemes) do
 		if token.text ~= "comment" then
 			if token.text == "if" and expressionBeforeIf[previousToken] then
-				return source
+				candidates[token.start] = true
 			end
 			previousToken = token.text
 		end
 	end
+	if next(candidates) then
+		local parseLexemes = {}
+		for _, token in ipairs(lexemes) do
+			if not (token.text == "literal" and string.sub(source, token.start, token.start) == "`") then
+				parseLexemes[#parseLexemes + 1] = token
+			end
+		end
+		for _, token in ipairs(templateTokens) do
+			parseLexemes[#parseLexemes + 1] = token
+		end
+		table.sort(parseLexemes, function(a, b)
+			return a.start < b.start
+		end)
+		local _, ranges = guessLuauVariableNames(source, parseLexemes, false, nil, candidates)
+		table.sort(ranges, function(a, b)
+			return a.start < b.start or a.start == b.start and a.finish > b.finish
+		end)
+		local merged = {}
+		for _, range in ipairs(ranges) do
+			local last = merged[#merged]
+			if not last or range.start > last.finish then
+				merged[#merged + 1] = range
+			end
+		end
+		local filtered, index = {}, 1
+		for _, token in ipairs(lexemes) do
+			while merged[index] and token.start > merged[index].finish do
+				index = index + 1
+			end
+			local range = merged[index]
+			if not range or token.start < range.start then
+				filtered[#filtered + 1] = token
+			elseif token.start == range.start then
+				filtered[#filtered + 1] =
+					{ start = range.start, finish = range.finish, line = range.line, text = "conditional" }
+				local currentLine = range.line
+				for _ in string.gmatch(string.sub(source, range.start, range.finish), "\n") do
+					currentLine = currentLine + 1
+					protected[currentLine] = true
+				end
+			end
+		end
+		lexemes = filtered
+		tokens = {}
+		for _, token in ipairs(lexemes) do
+			if token.text ~= "comment" and token.text ~= "literal" then
+				tokens[token.line] = tokens[token.line] or {}
+				table.insert(tokens[token.line], token.text)
+			end
+		end
+	end
+
 	local balanced = true
 	local stack = {}
 	local closing = { [")"] = "(", ["]"] = "[", ["}"] = "{" }
@@ -1439,11 +1500,6 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 				end
 				leading = false
 			else
-				-- Luau conditional expressions have no closing `end`. Preserve
-				-- the source when an `if` occurs in an expression position.
-				if token == "if" and index ~= 1 then
-					return source
-				end
 				if token == "then" or token == "do" or token == "function" then
 					table.insert(stack, "block")
 				elseif token == "repeat" then

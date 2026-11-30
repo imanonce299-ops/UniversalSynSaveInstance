@@ -478,4 +478,9 @@ equal(actualA,expectedA); equal(actualB,expectedB)
 renameFixture("local Color3_fromRGB_ret=Color3.fromRGB(236,204,39); local v7=Color3_fromRGB_ret; return v7",
     "local yellowColor=Color3.fromRGB(236,204,39); local yellowColor2=yellowColor; return yellowColor2")
 renameFixture("local v7; local v8=v7; return v8", "local value; local value2=value; return value2")
+fixture("local x=if ready then 1 else 2;print(x)", "local x = if ready then 1 else 2;\nprint(x)")
+fixture("if ready then\nlocal text=`hello {name}`;print(text)\nend",
+    "if ready then\n\tlocal text = `hello {name}`;\n\tprint(text)\nend")
+fixture("local text=`line one\n  keep literal indentation\nlast`;print(text)",
+    "local text = `line one\n  keep literal indentation\nlast`;\nprint(text)")
 print(("Passed %d source formatter and name guessing checks"):format(checks))
