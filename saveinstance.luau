@@ -32,8 +32,123 @@ local function arrayToDict(t, mixedMode, valueOverride, typeStrict)
 end
 
 -- BEGIN SOURCE FORMATTER
--- A deliberately limited parser: unsupported grammar leaves all names unchanged.
+-- A limited descriptive-name parser, with an independent factory-context fallback.
 -- Bindings are resolved before replacements, including captures and shadowing.
+-- A uniform alpha rename for a complete returned factory does not need its body grammar.
+-- Every variable spelling u1 in that factory (including shadowed bindings) uses one
+-- globally unused spelling. This preserves captures and shadowing without partial edits.
+local function renameFactoryContext(source, lexemes)
+	local tokens, occupied = {}, {}
+	for _, token in ipairs(lexemes) do
+		if token.text ~= "comment" and token.text ~= "template" then
+			local raw = string.sub(source, token.start, token.finish)
+			tokens[#tokens + 1] = { raw = raw, start = token.start, finish = token.finish }
+			if string.match(raw, "^[%a_][%w_]*$") then
+				occupied[raw] = true
+			end
+		end
+	end
+	table.sort(tokens, function(a, b)
+		return a.start < b.start
+	end)
+	if
+		not (
+			tokens[1]
+			and tokens[1].raw == "return"
+			and tokens[2]
+			and tokens[2].raw == "function"
+			and tokens[3]
+			and tokens[3].raw == "("
+			and tokens[4]
+			and tokens[4].raw == "u1"
+		)
+	then
+		return source
+	end
+	local last = #tokens
+	while tokens[last] and tokens[last].raw == ";" do
+		last = last - 1
+	end
+	if not tokens[last] or tokens[last].raw ~= "end" then
+		return source
+	end
+	local compiler = loadstring or load
+	if type(compiler) ~= "function" then
+		return source
+	end
+	-- Parentheses reject multiple returned expressions; compilation never runs the source.
+	local expression = string.sub(source, tokens[2].start, tokens[last].finish)
+	local ok, compiled = pcall(compiler, "return (" .. expression .. ")")
+	if not ok or not compiled then
+		return source
+	end
+	local replacement, suffix = "_p", 2
+	while occupied[replacement] do
+		replacement = "_p" .. suffix
+		suffix = suffix + 1
+	end
+	local edits, stack = {}, {}
+	local close = { ["}"] = "{", [")"] = "(", ["]"] = "[" }
+	for index, token in ipairs(tokens) do
+		local raw = token.raw
+		if raw == "u1" then
+			local previous, following = tokens[index - 1], tokens[index + 1]
+			if
+				previous
+				and (
+					previous.raw == "type"
+					or previous.raw == "::"
+					or previous.raw == ":" and (not following or following.raw ~= "(")
+				)
+			then
+				return source
+			end
+			local member = previous and (previous.raw == "." or previous.raw == ":")
+			local field = following
+				and (following.raw == "=" or following.raw == ":")
+				and stack[#stack] == "{"
+				and previous
+				and previous.raw == "{"
+			-- A comma/semicolon in a surrounding table can be a field or a closure's
+			-- local/assignment list. Refuse that rare ambiguity rather than rename a key.
+			if
+				not member
+				and following
+				and (following.raw == "=" or following.raw == ":")
+				and stack[#stack] == "{"
+				and previous
+				and (previous.raw == "," or previous.raw == ";")
+			then
+				return source
+			end
+			if not member and not field then
+				edits[#edits + 1] = token
+			end
+		end
+		if raw == "{" or raw == "(" or raw == "[" then
+			stack[#stack + 1] = raw
+		elseif close[raw] then
+			if stack[#stack] ~= close[raw] then
+				return source
+			end
+			stack[#stack] = nil
+		end
+	end
+	local parts, start = {}, 1
+	for _, token in ipairs(edits) do
+		parts[#parts + 1] = string.sub(source, start, token.start - 1)
+		parts[#parts + 1] = replacement
+		start = token.finish + 1
+	end
+	parts[#parts + 1] = string.sub(source, start)
+	local renamed = table.concat(parts)
+	local valid, result = pcall(compiler, renamed)
+	if not valid or not result then
+		return source
+	end
+	return renamed
+end
+
 local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 	local tokens, occupied, bindings = {}, { self = true, _ENV = true }, {}
 	local keywords = {}
@@ -464,19 +579,16 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 			until not accept(",")
 		end
 		take(")")
-		annotation(
-			{
-				["return"] = true,
-				["local"] = true,
-				["if"] = true,
-				["for"] = true,
-				["while"] = true,
-				["repeat"] = true,
-				["do"] = true,
-				["end"] = true,
-			},
-			true
-		)
+		annotation({
+			["return"] = true,
+			["local"] = true,
+			["if"] = true,
+			["for"] = true,
+			["while"] = true,
+			["repeat"] = true,
+			["do"] = true,
+			["end"] = true,
+		}, true)
 		block()
 		take("end")
 		leave()
@@ -643,7 +755,7 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName)
 		assert(not peek(), "Unclosed block")
 	end)
 	if not ok then
-		return source
+		return renameFactoryContext(source, lexemes)
 	end
 	local edits, inferences = {}, {}
 	for _, binding in ipairs(bindings) do
@@ -763,9 +875,14 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 			return string.sub(source, start + 1, finish - 1)
 		end
 	end
-	-- Only the cleanup pass scans templates; layout/name inference remains conservative.
+	-- Cleanup and factory-context fallback scan templates; descriptive inference stays conservative.
 	-- Keep template contents opaque, including nested templates in expressions.
 	local skipTemplate
+	local templateTokens = {}
+	local function templateToken(start, finish, kind)
+		templateTokens[#templateTokens + 1] =
+			{ start = start, finish = finish, text = kind or string.sub(source, start, finish) }
+	end
 	local function skipQuoted(start)
 		local quote, cursor = string.sub(source, start, start), start + 1
 		while cursor <= length do
@@ -793,6 +910,9 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 				if not finish then
 					return
 				end
+				if char ~= "`" then
+					templateToken(cursor, finish, "literal")
+				end
 				cursor = finish + 1
 			elseif pair == "--" or char == "[" and longBracket(cursor) ~= nil then
 				local begin = pair == "--" and cursor + 2 or cursor
@@ -807,7 +927,12 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 				else
 					cursor = string.find(source, "\n", begin, true) or length + 1
 				end
+			elseif string.match(char, "[%a_]") then
+				local _, finish = string.find(source, "[%a_][%w_]*", cursor)
+				templateToken(cursor, finish)
+				cursor = finish + 1
 			elseif char == "{" then
+				templateToken(cursor, cursor)
 				depth = depth + 1
 				cursor = cursor + 1
 			elseif char == "}" then
@@ -815,8 +940,12 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 				if depth == 0 then
 					return cursor
 				end
+				templateToken(cursor, cursor)
 				cursor = cursor + 1
 			else
+				if not string.match(char, "%s") then
+					templateToken(cursor, cursor)
+				end
 				cursor = cursor + 1
 			end
 		end
@@ -844,14 +973,14 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 		local char = string.sub(source, position, position)
 		local pair = string.sub(source, position, position + 1)
 		if char == "`" then
-			if not cleanComments then
+			if not cleanComments and not guessNames then
 				return source
 			end
 			local finish = skipTemplate(position)
 			if not finish then
 				return source
 			end
-			consume(finish, true, "literal")
+			consume(finish, true, "template")
 		elseif pair == "--" or char == "[" and longBracket(position) ~= nil then
 			local start = pair == "--" and position + 2 or position
 			local equals = longBracket(start)
@@ -985,6 +1114,9 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 		return (string.gsub(table.concat(parts), "^%s+", ""))
 	end
 	if guessNames then
+		for _, token in ipairs(templateTokens) do
+			lexemes[#lexemes + 1] = token
+		end
 		return guessLuauVariableNames(source, lexemes, annotate, moduleName)
 	end
 

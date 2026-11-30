@@ -168,7 +168,14 @@ they are assigned to. Public function/method keys such as `new`, `Open`, and
 `Close` stay intact so existing callers keep working. Generated constructor
 parameters can become `options`, constructed objects become `instance`, and
 module tables used with `setmetatable` use the script's name where valid.
-Unsupported grammar leaves names unchanged rather than guessing across scopes.
+When descriptive inference encounters unsupported grammar, a separate fallback
+handles complete `return function(u1) ... end` factories. It renames the outer
+parameter and references (including captures and interpolation expressions) without
+parsing the body grammar. It chooses one globally unused `_p` spelling throughout
+that factory to preserve any same-name shadowing. Original/transformed source is
+compiled without execution; ambiguous public keys or type-name collisions are left
+unchanged rather than risking a partial edit. Multiple returned expressions are
+excluded because a later expression could refer to an unrelated global `u1`.
 
 Examples of inference:
 
@@ -336,3 +343,9 @@ Public voxel API contracts follow [Roblox's Terrain documentation](https://creat
 <https://discord.com/invite/wx4ThpAsmw> **/** <https://discord.gg/wx4ThpAsmw><br />
 [<img src="https://discordapp.com/api/guilds/1022465460517740654/widget.png?style=banner2" alt="Our Official Discord Server!"></img>](https://discord.com/invite/wx4ThpAsmw)<br />
 
+
+Run the native factory-fallback regression suite with:
+
+```powershell
+python tests/factory_context.py <path-to-luau.exe>
+```
