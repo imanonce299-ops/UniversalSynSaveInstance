@@ -26,6 +26,10 @@ local binary = "<roblox!\137\255\r\n\26\n\0\0"
 	.. frame("END\0", "</roblox>")
 equal(tools.checksum("Wikipedia"), "11e60398") -- Independent Adler-32 test vector.
 equal(tools.checksum({ "Wiki", "pedia" }), "11e60398")
+local readerPieces={binary:sub(1,18),binary:sub(19,45),binary:sub(46)}
+local function reader(index)return readerPieces[index]end
+equal(tools.checksum(reader),tools.checksum(binary))
+equal(tools.validateOutput(reader,true).bytes,#binary)
 local validation = tools.validateOutput({ binary:sub(1, 3), "", binary:sub(4, 37), binary:sub(38) }, true)
 equal(validation.bytes, #binary)
 equal(validation.instances, 0)

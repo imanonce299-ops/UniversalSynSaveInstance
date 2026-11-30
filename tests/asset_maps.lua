@@ -99,7 +99,7 @@ local blob = string.rep("A", 140000)
 local archive = maps.archive(maps.normalize({ [key] = blob }), function(value)
 	return value
 end)
-equal(#archive.children[1].children, 3)
+equal(#archive.children[1].children, 4)
 local payloadLoads = 0
 local function materialize(descriptor)
 	local children = {}
@@ -140,7 +140,7 @@ equal(payloadLoads, 0)
 equal(loaded.entries[key].bytes, #blob)
 equal(loaded.entries[key].checksum, tools.checksum(blob))
 equal(loaded.entries[key].ReadBase64(), blob)
-equal(payloadLoads, 3)
+equal(payloadLoads, 4)
 for _, child in ipairs(archive.children[1].children) do
 	equal(#child.source < 61000, true)
 end

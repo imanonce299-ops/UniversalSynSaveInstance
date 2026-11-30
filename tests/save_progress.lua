@@ -62,7 +62,7 @@ equal(frames[#frames].detail, "2/10 native chunks; 5 voxel blocks")
 progress:SetPhase("Collecting instances", nil, true)
 equal(frames[#frames].detail, "")
 
--- Without a visible status label, preserve the ten-second watchdog interval.
+-- Old ten-second values are capped; hiding UI must not disable responsiveness.
 local silentYields = 0
 local silent = create(function()
 	return now
@@ -73,8 +73,14 @@ end, function()
 end, 10)
 now = now + 1
 silent:Refresh(false)
-equal(silentYields, 0)
+equal(silentYields, 1)
 now = now + 10
 silent:Refresh(false)
-equal(silentYields, 1)
+equal(silentYields, 2)
+local quietYields,quietRenders=0,0
+local quiet=create(function()return now end,function()quietRenders=quietRenders+1 end,
+    function()quietYields=quietYields+1 end,function()return 0 end)
+for _=1,100 do now=now+0.01;quiet:Refresh(false) end
+equal(quietYields,100)
+equal(quietRenders<=5,true)
 print(("Passed %d save progress checks"):format(checks))

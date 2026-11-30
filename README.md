@@ -389,3 +389,29 @@ It detected no remaining generated local/first-parameter declarations. The
 check did not execute the exported scripts or change/save the place; it validates
 formatting and syntax, not gameplay behavior. Private script contents were not
 added to this repository.
+
+
+Save responsiveness and memory use:
+
+- `WorkTimeBudget` defaults to 0.008 seconds and is independent of `ShowStatus`.
+  Formatting, checksums, source-cache loading, terrain archive encoding, collection,
+  and encoding cooperate with frame scheduling. The status label still refreshes
+  separately, about four times per second.
+- Output segments default to 1 MiB. Binary checkpoint replay validates and reads
+  staged segments lazily, retaining one staged segment instead of the full staged
+  snapshot. Serialization buffers are released before replay or final readback,
+  and existing-output buffers are released before allocating final readback.
+- Terrain archive payloads are base64-encoded in aligned 45,000-byte windows, with
+  yields between windows, rather than encoding a whole fragment at once.
+- Zstd compression now defaults to level 3 rather than 9. Higher levels remain
+  available explicitly; lower compression work trades some file size for speed.
+
+These changes reduce Lua-side stalls and memory spikes. Native executor calls,
+terrain copying, compression, filesystem calls, and full-file readback cannot be
+interrupted halfway through a native call. XML structural validation and writers
+without working `appendfile` still require whole-file strings. This cannot promise
+that an executor or the Roblox process will never crash.
+
+```powershell
+python tests/save_performance.py <path-to-luau.exe>
+```

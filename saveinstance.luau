@@ -149,7 +149,7 @@ local function renameFactoryContext(source, lexemes)
 	return renamed
 end
 
-local function guessLuauVariableNames(source, lexemes, annotate, moduleName, layoutCandidates)
+local function guessLuauVariableNames(source, lexemes, annotate, moduleName, layoutCandidates, yieldIfDue)
 	local tokens, occupied, bindings = {}, { self = true, _ENV = true }, {}
 	local keywords = {}
 	for word in
@@ -227,6 +227,9 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName, lay
 		local token = assert(peek(), "Unexpected end of source")
 		assert(not expected or token.raw == expected, "Unsupported syntax")
 		cursor = cursor + 1
+		if yieldIfDue and cursor % 256 == 0 then
+			yieldIfDue()
+		end
 		return token
 	end
 	local function accept(word)
@@ -1058,9 +1061,19 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName, lay
 end
 
 -- Preserve token spelling and literal contents while improving whitespace.
-local function formatLuauSource(source, reflowed, guessNames, annotate, moduleName, cleanComments, normalizeTypes)
+local function formatLuauSource(
+	source,
+	reflowed,
+	guessNames,
+	annotate,
+	moduleName,
+	cleanComments,
+	normalizeTypes,
+	yieldIfDue
+)
 	local lines, tokens, protected, lexemes = {}, {}, {}, {}
 	local line, position, length = 1, 1, #source
+	local lastPoll = 0
 	local function consume(finish, literal, token)
 		if token then
 			table.insert(lexemes, { text = token, start = position, finish = finish, line = line })
@@ -1073,6 +1086,10 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 			end
 		end
 		position = finish + 1
+		if yieldIfDue and position - lastPoll >= 4096 then
+			lastPoll = position
+			yieldIfDue()
+		end
 	end
 	local function longBracket(start)
 		local finish = start + 1
@@ -1129,6 +1146,9 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 	local function skipQuoted(start)
 		local quote, cursor = string.sub(source, start, start), start + 1
 		while cursor <= length do
+			if yieldIfDue and cursor % 4096 == 0 then
+				yieldIfDue()
+			end
 			local char = string.sub(source, cursor, cursor)
 			if char == "\\" then
 				cursor = cursor + 2
@@ -1142,6 +1162,9 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 	local function skipExpression(start)
 		local cursor, depth = start, 1
 		while cursor <= length do
+			if yieldIfDue and cursor % 4096 == 0 then
+				yieldIfDue()
+			end
 			local char, pair = string.sub(source, cursor, cursor), string.sub(source, cursor, cursor + 1)
 			if char == '"' or char == "'" or char == "`" then
 				local finish
@@ -1229,6 +1252,9 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 		templateToken(start, start, "template")
 		local cursor = start + 1
 		while cursor <= length do
+			if yieldIfDue and cursor % 4096 == 0 then
+				yieldIfDue()
+			end
 			local char = string.sub(source, cursor, cursor)
 			if char == "\\" then
 				cursor = cursor + 2
@@ -1273,6 +1299,9 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 		elseif char == '"' or char == "'" then
 			local finish = position + 1
 			while finish <= length do
+				if yieldIfDue and finish % 4096 == 0 then
+					yieldIfDue()
+				end
 				local nextChar = string.sub(source, finish, finish)
 				if nextChar == "\\" then
 					finish = finish + 2
@@ -1386,7 +1415,7 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 		table.sort(lexemes, function(a, b)
 			return a.start < b.start
 		end)
-		return guessLuauVariableNames(source, lexemes, annotate, moduleName)
+		return guessLuauVariableNames(source, lexemes, annotate, moduleName, nil, yieldIfDue)
 	end
 
 	-- Layout uses a small block stack, not the full Luau grammar. Detect expression
@@ -1444,7 +1473,7 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 		table.sort(parseLexemes, function(a, b)
 			return a.start < b.start
 		end)
-		local _, ranges = guessLuauVariableNames(source, parseLexemes, false, nil, candidates)
+		local _, ranges = guessLuauVariableNames(source, parseLexemes, false, nil, candidates, yieldIfDue)
 		table.sort(ranges, function(a, b)
 			return a.start < b.start or a.start == b.start and a.finish > b.finish
 		end)
@@ -1495,6 +1524,9 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 	end
 	local start, lineNumber = 1, 1
 	repeat
+		if yieldIfDue then
+			yieldIfDue()
+		end
 		local finish = string.find(source, "\n", start, true)
 		local raw = string.sub(source, start, finish and finish - 1 or length)
 		local lineTokens = tokens[lineNumber] or {}
@@ -1677,13 +1709,13 @@ local function formatLuauSource(source, reflowed, guessNames, annotate, moduleNa
 		end
 		table.insert(parts, string.sub(source, cursor))
 		-- Validate the new layout too; errors are caught by formatScriptSource.
-		return formatLuauSource(table.concat(parts), true)
+		return formatLuauSource(table.concat(parts), true, false, false, nil, false, false, yieldIfDue)
 	end
 	return table.concat(lines, "\n")
 end
 
-local function formatScriptSource(source, formatter, instance, guessNames, annotate)
-	local normalized, typed = pcall(formatLuauSource, source, false, false, false, nil, false, true)
+local function formatScriptSource(source, formatter, instance, guessNames, annotate, yieldIfDue)
+	local normalized, typed = pcall(formatLuauSource, source, false, false, false, nil, false, true, yieldIfDue)
 	if normalized then
 		source = typed
 	end
@@ -1697,12 +1729,12 @@ local function formatScriptSource(source, formatter, instance, guessNames, annot
 				moduleName = name
 			end
 		end
-		local ok, renamed = pcall(formatLuauSource, source, false, true, annotate, moduleName)
+		local ok, renamed = pcall(formatLuauSource, source, false, true, annotate, moduleName, false, false, yieldIfDue)
 		if ok then
 			source = renamed
 		end
 	end
-	local cleaned, result = pcall(formatLuauSource, source, false, false, annotate, nil, true)
+	local cleaned, result = pcall(formatLuauSource, source, false, false, annotate, nil, true, false, yieldIfDue)
 	if cleaned then
 		source = result
 	end
@@ -1712,7 +1744,7 @@ local function formatScriptSource(source, formatter, instance, guessNames, annot
 	local callback = formatter
 	if formatter == true then
 		callback = function(text)
-			return formatLuauSource(text)
+			return formatLuauSource(text, false, false, false, nil, false, false, yieldIfDue)
 		end
 	end
 	local ok, formatted = pcall(callback, source, instance)
@@ -1729,14 +1761,25 @@ end
 -- BEGIN SAVE TOOLS
 local SaveTools = {}
 do
+	local function nextChunk(chunks, index)
+		index = index + 1
+		local chunk = type(chunks) == "function" and chunks(index) or type(chunks) == "table" and chunks[index]
+		if chunk ~= nil and chunk ~= false then
+			return index, chunk
+		end
+	end
 	function SaveTools.checksum(chunks, yieldIfDue)
-		if type(chunks) == "string" then chunks = { chunks } end
+		if type(chunks) == "string" then
+			chunks = { chunks }
+		end
 		local a, b, size = 1, 0, 0
-		for _, chunk in ipairs(chunks) do
+		for _, chunk in nextChunk, chunks, 0 do
 			for index = 1, #chunk do
 				a = (a + string.byte(chunk, index)) % 65521
 				b = (b + a) % 65521
-				if yieldIfDue and index % 65536 == 0 then yieldIfDue() end
+				if yieldIfDue and index % 4096 == 0 then
+					yieldIfDue()
+				end
 			end
 			size = size + #chunk
 		end
@@ -1744,13 +1787,25 @@ do
 	end
 
 	function SaveTools.report(placeId)
-		local report = { data = { version = 1, placeId = placeId, status = "preparing", counts = {}, samples = {},
-			validation = { level = "file framing and byte integrity", status = "pending" }, warnings = {}, sampleLimit = 100 } }
+		local report = {
+			data = {
+				version = 1,
+				placeId = placeId,
+				status = "preparing",
+				counts = {},
+				samples = {},
+				validation = { level = "file framing and byte integrity", status = "pending" },
+				warnings = {},
+				sampleLimit = 100,
+			},
+		}
 		local seen = {}
 		function report:Count(category, key, detail, amount)
 			if key ~= nil then
 				seen[category] = seen[category] or {}
-				if seen[category][key] then return end
+				if seen[category][key] then
+					return
+				end
 				seen[category][key] = true
 			end
 			local data = self.data
@@ -1763,9 +1818,13 @@ do
 			end
 		end
 		function report:Warn(message)
-            if seen.warnings and seen.warnings[tostring(message)] then return end
+			if seen.warnings and seen.warnings[tostring(message)] then
+				return
+			end
 			self:Count("warnings", tostring(message))
-			if #self.data.warnings < self.data.sampleLimit then table.insert(self.data.warnings, tostring(message)) end
+			if #self.data.warnings < self.data.sampleLimit then
+				table.insert(self.data.warnings, tostring(message))
+			end
 		end
 		return report
 	end
@@ -1779,17 +1838,24 @@ do
 	function SaveTools.validateOutput(chunks, binary, yieldIfDue)
 		local digest, length = SaveTools.checksum(chunks, yieldIfDue)
 		local result = { checksum = digest, bytes = length, format = binary and "binary" or "xml" }
+		local chunkAt = type(chunks) == "function" and chunks or function(index)
+			return chunks[index]
+		end
 		if binary then
 			local index, offset, consumed = 1, 1, 0
 			local function read(count, skip)
 				assert(count >= 0 and consumed + count <= length, "Truncated binary chunk")
 				local parts = {}
 				while count > 0 do
-					local chunk = assert(chunks[index], "Missing binary segment")
+					local chunk = assert(chunkAt(index), "Missing binary segment")
 					local take = math.min(count, #chunk - offset + 1)
-					if not skip and take > 0 then table.insert(parts, string.sub(chunk, offset, offset + take - 1)) end
+					if not skip and take > 0 then
+						table.insert(parts, string.sub(chunk, offset, offset + take - 1))
+					end
 					count, offset, consumed = count - take, offset + take, consumed + take
-					if offset > #chunk then index, offset = index + 1, 1 end
+					if offset > #chunk then
+						index, offset = index + 1, 1
+					end
 				end
 				return not skip and table.concat(parts) or nil
 			end
@@ -1799,14 +1865,22 @@ do
 			local classes, instances = u32(header, 17), u32(header, 21)
 			local instChunks, parentChunks, finished, compressed = 0, 0, false, 0
 			while consumed < length do
-				if yieldIfDue then yieldIfDue() end
+				if yieldIfDue then
+					yieldIfDue()
+				end
 				local frame = read(16)
 				local name, packed, unpacked = string.sub(frame, 1, 4), u32(frame, 5), u32(frame, 9)
 				assert(u32(frame, 13) == 0, "Invalid chunk reserved bytes")
 				local payload = packed > 0 and packed or unpacked
-				if packed > 0 then compressed = compressed + 1 end
-				if name == "INST" then instChunks = instChunks + 1 end
-				if name == "PRNT" then parentChunks = parentChunks + 1 end
+				if packed > 0 then
+					compressed = compressed + 1
+				end
+				if name == "INST" then
+					instChunks = instChunks + 1
+				end
+				if name == "PRNT" then
+					parentChunks = parentChunks + 1
+				end
 				if name == "END\0" then
 					assert(packed == 0 and read(payload) == "</roblox>", "Invalid END chunk")
 					assert(consumed == length, "Bytes after END chunk")
@@ -1819,13 +1893,26 @@ do
 			assert(finished and parentChunks == 1 and instChunks == classes, "Binary class/parent/end chunk mismatch")
 			result.classes, result.instances, result.compressedChunks = classes, instances, compressed
 		else
-			local source, stack, position, roots, items = table.concat(chunks), {}, 1, 0, 0
+			local pieces = chunks
+			if type(chunks) == "function" then
+				pieces = {}
+				for _, chunk in nextChunk, chunks, 0 do
+					pieces[#pieces + 1] = chunk
+				end
+			end
+			local source = table.concat(pieces)
+			pieces = nil
+			local stack, position, roots, items = {}, 1, 0, 0
 			while position <= #source do
-				if yieldIfDue then yieldIfDue() end
+				if yieldIfDue then
+					yieldIfDue()
+				end
 				local start = string.find(source, "<", position, true)
 				local text = string.sub(source, position, start and start - 1 or #source)
 				assert(#stack > 0 or not string.find(text, "%S"), "Text outside XML root")
-				if not start then break end
+				if not start then
+					break
+				end
 				if string.sub(source, start, start + 8) == "<![CDATA[" then
 					assert(#stack > 0, "CDATA outside XML root")
 					position = assert(string.find(source, "]]>", start + 9, true), "Unclosed CDATA") + 3
@@ -1837,9 +1924,15 @@ do
 					local finish, quote = start + 1, nil
 					while finish <= #source do
 						local char = string.sub(source, finish, finish)
-						if quote then if char == quote then quote = nil end
-						elseif char == '"' or char == "'" then quote = char
-						elseif char == ">" then break end
+						if quote then
+							if char == quote then
+								quote = nil
+							end
+						elseif char == '"' or char == "'" then
+							quote = char
+						elseif char == ">" then
+							break
+						end
 						finish = finish + 1
 					end
 					assert(finish <= #source and not quote, "Unclosed XML tag")
@@ -1852,10 +1945,17 @@ do
 						local name = assert(string.match(tag, "^<([%w_:.-]+)[%s/>]"), "Unsupported XML tag/declaration")
 						if #stack == 0 then
 							roots = roots + 1
-							assert(roots == 1 and name == "roblox" and string.match(tag, "version%s*=%s*['\"]4['\"]"), "Invalid XML root/version")
+							assert(
+								roots == 1 and name == "roblox" and string.match(tag, "version%s*=%s*['\"]4['\"]"),
+								"Invalid XML root/version"
+							)
 						end
-						if name == "Item" then items = items + 1 end
-						if not string.match(tag, "/%s*>$") then table.insert(stack, name) end
+						if name == "Item" then
+							items = items + 1
+						end
+						if not string.match(tag, "/%s*>$") then
+							table.insert(stack, name)
+						end
 					end
 					position = finish + 1
 				end
@@ -1873,45 +1973,91 @@ do
 	end
 
 	function SaveTools.loadJournal(fs, pointer, decode, placeId)
-		if not fs.exists(pointer) then return nil end
+		if not fs.exists(pointer) then
+			return nil
+		end
 		local journal = decode(fs.read(pointer))
-		assert(type(journal) == "table" and journal.version == 1 and journal.placeId == placeId, "Invalid checkpoint/place")
-		assert(journal.status == "staging" or journal.status == "ready" or journal.status == "writing" or journal.status == "verified", "Invalid checkpoint status")
-        if journal.status == "verified" then return nil end
-        if journal.report then
-            assert(type(journal.report) == "table" and type(journal.report.counts) == "table"
-                and type(journal.report.warnings) == "table" and type(journal.report.samples) == "table"
-                and type(journal.report.sampleLimit) == "number", "Invalid checkpoint report")
-        end
-		assert(type(journal.path) == "string" and string.match(journal.path, "%.rbx[lm]x?$"), "Invalid checkpoint output path")
-		assert(type(journal.parts) == "table" and type(journal.bytes) == "number" and journal.bytes > 0, "Invalid checkpoint size")
+		assert(
+			type(journal) == "table" and journal.version == 1 and journal.placeId == placeId,
+			"Invalid checkpoint/place"
+		)
+		assert(
+			journal.status == "staging"
+				or journal.status == "ready"
+				or journal.status == "writing"
+				or journal.status == "verified",
+			"Invalid checkpoint status"
+		)
+		if journal.status == "verified" then
+			return nil
+		end
+		if journal.report then
+			assert(
+				type(journal.report) == "table"
+					and type(journal.report.counts) == "table"
+					and type(journal.report.warnings) == "table"
+					and type(journal.report.samples) == "table"
+					and type(journal.report.sampleLimit) == "number",
+				"Invalid checkpoint report"
+			)
+		end
+		assert(
+			type(journal.path) == "string" and string.match(journal.path, "%.rbx[lm]x?$"),
+			"Invalid checkpoint output path"
+		)
+		assert(
+			type(journal.parts) == "table" and type(journal.bytes) == "number" and journal.bytes > 0,
+			"Invalid checkpoint size"
+		)
 		local size = 0
 		for _, part in ipairs(journal.parts) do
-			assert(type(part.length) == "number" and part.length > 0 and part.length % 1 == 0 and type(part.hash) == "string", "Invalid checkpoint part")
+			assert(
+				type(part.length) == "number"
+					and part.length > 0
+					and part.length % 1 == 0
+					and type(part.hash) == "string",
+				"Invalid checkpoint part"
+			)
 			size = size + part.length
 		end
-		if journal.status ~= "staging" then assert(size == journal.bytes, "Incomplete checkpoint manifest") end
+		if journal.status ~= "staging" then
+			assert(size == journal.bytes, "Incomplete checkpoint manifest")
+		end
 		return journal
 	end
 
-    function SaveTools.commitJournal(fs, pointer, encode, journal)
-        local text = encode(journal)
-        fs.write(pointer, text)
-        assert(fs.read(pointer) == text, "Checkpoint journal write/readback mismatch")
-    end
+	function SaveTools.commitJournal(fs, pointer, encode, journal)
+		local text = encode(journal)
+		fs.write(pointer, text)
+		assert(fs.read(pointer) == text, "Checkpoint journal write/readback mismatch")
+	end
 
 	function SaveTools.stageOutput(fs, folder, pointer, encode, chunks, options)
 		local hash, bytes
-        if options.validation and options.validation.structurePassed then
-            hash, bytes = options.validation.checksum, options.validation.bytes
-        else hash, bytes = SaveTools.checksum(chunks, options.yieldIfDue) end
-		local journal = { version = 1, placeId = options.placeId, id = options.id, path = options.path,
-			binary = options.binary, bytes = bytes, hash = hash, status = "staging", parts = {}, report = options.report }
+		if options.validation and options.validation.structurePassed then
+			hash, bytes = options.validation.checksum, options.validation.bytes
+		else
+			hash, bytes = SaveTools.checksum(chunks, options.yieldIfDue)
+		end
+		local journal = {
+			version = 1,
+			placeId = options.placeId,
+			id = options.id,
+			path = options.path,
+			binary = options.binary,
+			bytes = bytes,
+			hash = hash,
+			status = "staging",
+			parts = {},
+			report = options.report,
+		}
 		SaveTools.commitJournal(fs, pointer, encode, journal)
 		local pieces, size = {}, 0
-		local limit = options.segmentSize or 4194304
+		local limit = options.segmentSize or 1048576
 		local function flush()
-			if size == 0 then return end
+			if size == 0 then
+				return
+			end
 			local data, index = table.concat(pieces), #journal.parts + 1
 			local partHash = SaveTools.checksum(data, options.yieldIfDue)
 			local path = SaveTools.partPath(folder, journal, index)
@@ -1920,7 +2066,9 @@ do
 			journal.parts[index] = { length = #data, hash = partHash }
 			SaveTools.commitJournal(fs, pointer, encode, journal)
 			pieces, size = {}, 0
-			if options.progress then options.progress("Checkpointing output", tostring(index) .. " segments") end
+			if options.progress then
+				options.progress("Checkpointing output", tostring(index) .. " segments")
+			end
 		end
 		for _, chunk in ipairs(chunks) do
 			local offset = 1
@@ -1928,8 +2076,12 @@ do
 				local take = math.min(limit - size, #chunk - offset + 1)
 				pieces[#pieces + 1] = string.sub(chunk, offset, offset + take - 1)
 				size, offset = size + take, offset + take
-				if size == limit then flush() end
-				if options.yieldIfDue then options.yieldIfDue() end
+				if size == limit then
+					flush()
+				end
+				if options.yieldIfDue then
+					options.yieldIfDue()
+				end
 			end
 		end
 		flush()
@@ -1948,34 +2100,68 @@ do
 			return data
 		end
 		-- Validate all staged data before changing the destination.
-		local staged = {}
-		for index = 1, #journal.parts do staged[index] = readPart(index) end
+		local cachedIndex, cachedData
+		local function staged(index)
+			if not journal.parts[index] then
+				return nil
+			end
+			if index ~= cachedIndex then
+				cachedData = readPart(index)
+				cachedIndex = index
+			end
+			return cachedData
+		end
 		local validation = SaveTools.validateOutput(staged, journal.binary, yieldIfDue)
-		assert(validation.checksum == journal.hash and validation.bytes == journal.bytes, "Checkpoint snapshot mismatch")
+		assert(
+			validation.checksum == journal.hash and validation.bytes == journal.bytes,
+			"Checkpoint snapshot mismatch"
+		)
 		local existing = fs.exists(journal.path) and fs.read(journal.path) or ""
 		local prefix, offset = 0, 1
-		for index, data in ipairs(staged) do
-			if string.sub(existing, offset, offset + #data - 1) ~= data then break end
+		for index, data in nextChunk, staged, 0 do
+			if string.sub(existing, offset, offset + #data - 1) ~= data then
+				break
+			end
 			prefix, offset = index, offset + #data
 		end
 		journal.status = "writing"
 		SaveTools.commitJournal(fs, pointer, encode, journal)
 		if fs.append then
 			-- Discard an incomplete segment but keep the verified complete prefix.
-			if #existing ~= offset - 1 then fs.write(journal.path, string.sub(existing, 1, offset - 1))
-			elseif not fs.exists(journal.path) then fs.write(journal.path, "") end
-			for index = prefix + 1, #staged do
-				fs.append(journal.path, staged[index])
-				offset = offset + #staged[index]
+			if #existing ~= offset - 1 then
+				fs.write(journal.path, string.sub(existing, 1, offset - 1))
+			elseif not fs.exists(journal.path) then
+				fs.write(journal.path, "")
+			end
+			existing = nil
+			for index = prefix + 1, #journal.parts do
+				local data = staged(index)
+				fs.append(journal.path, data)
+				offset = offset + #data
 				journal.writtenParts = index
 				SaveTools.commitJournal(fs, pointer, encode, journal)
-				if progress then progress("Writing output", (offset - 1) .. "/" .. journal.bytes .. " bytes") end
-				if yieldIfDue then yieldIfDue() end
+				if progress then
+					progress("Writing output", (offset - 1) .. "/" .. journal.bytes .. " bytes")
+				end
+				if yieldIfDue then
+					yieldIfDue()
+				end
 			end
-		else fs.write(journal.path, table.concat(staged)) end
+		else
+			existing = nil
+			local pieces = {}
+			for index = 1, #journal.parts do
+				pieces[index] = staged(index)
+			end
+			fs.write(journal.path, table.concat(pieces))
+		end
+		existing, cachedData = nil, nil
+		if yieldIfDue then
+			yieldIfDue()
+		end
 		local readback = fs.read(journal.path)
 		local physical = SaveTools.validateOutput({ readback }, journal.binary, yieldIfDue)
-        assert(physical.bytes == journal.bytes and physical.checksum == journal.hash, "Final output readback mismatch")
+		assert(physical.bytes == journal.bytes and physical.checksum == journal.hash, "Final output readback mismatch")
 		journal.status = "verified"
 		SaveTools.commitJournal(fs, pointer, encode, journal)
 		validation.readback = "verified"
@@ -1984,18 +2170,28 @@ do
 
 	function SaveTools.cleanJournal(fs, folder, pointer, journal)
 		if not fs.remove then
-            for index = 1, #journal.parts do pcall(fs.write, SaveTools.partPath(folder, journal, index), "") end
-            return
-        end
-		for index = 1, #journal.parts do pcall(fs.remove, SaveTools.partPath(folder, journal, index)) end
+			for index = 1, #journal.parts do
+				pcall(fs.write, SaveTools.partPath(folder, journal, index), "")
+			end
+			return
+		end
+		for index = 1, #journal.parts do
+			pcall(fs.remove, SaveTools.partPath(folder, journal, index))
+		end
 		pcall(fs.remove, pointer)
 	end
 
-	function SaveTools.scriptCache(fs, path, encode, decode, base64encode, onWarning)
+	function SaveTools.scriptCache(fs, path, encode, decode, base64encode, onWarning, yieldIfDue)
 		local cache, index = {}, {}
 		local function remember(record)
-			assert(type(record) == "table" and record.version == 1 and type(record.bytecode) == "string"
-				and type(record.source) == "string" and SaveTools.checksum(record.source) == record.hash, "Invalid source checkpoint")
+			assert(
+				type(record) == "table"
+					and record.version == 1
+					and type(record.bytecode) == "string"
+					and type(record.source) == "string"
+					and SaveTools.checksum(record.source, yieldIfDue) == record.hash,
+				"Invalid source checkpoint"
+			)
 			index[record.bytecode] = record.source
 		end
 		local lines, damaged = {}, false
@@ -2003,31 +2199,60 @@ do
 			local text = fs.read(path)
 			local position = 1
 			while position <= #text do
+				if yieldIfDue then
+					yieldIfDue()
+				end
 				local finish = string.find(text, "\n", position, true)
-				if not finish then damaged = true; break end
+				if not finish then
+					damaged = true
+					break
+				end
 				local line = string.sub(text, position, finish - 1)
-				local ok = pcall(function() remember(decode(line)) end)
-				if ok then lines[#lines + 1] = line .. "\n" else damaged = true end
+				local ok = pcall(function()
+					remember(decode(line))
+				end)
+				if ok then
+					lines[#lines + 1] = line .. "\n"
+				else
+					damaged = true
+				end
 				position = finish + 1
 			end
 			if damaged then
 				fs.write(path, table.concat(lines))
-				if onWarning then onWarning("Recovered valid source checkpoints; ignored incomplete/corrupt records") end
+				if onWarning then
+					onWarning("Recovered valid source checkpoints; ignored incomplete/corrupt records")
+				end
 			end
 		end
-		function cache:Get(bytecode) return index[base64encode(bytecode)] end
+		function cache:Get(bytecode)
+			return index[base64encode(bytecode)]
+		end
 		function cache:Put(bytecode, source)
 			local key = base64encode(bytecode)
-			if index[key] == source then return true end
+			if index[key] == source then
+				return true
+			end
 			index[key] = source
-			if self.disabled then return false end
+			if self.disabled then
+				return false
+			end
 			local ok, failure = pcall(function()
-				local record = { version = 1, bytecode = key, source = source, hash = SaveTools.checksum(source) }
+				local record =
+					{ version = 1, bytecode = key, source = source, hash = SaveTools.checksum(source, yieldIfDue) }
 				local line = encode(record) .. "\n"
-				if fs.append then fs.append(path, line)
-				else fs.write(path, (fs.exists(path) and fs.read(path) or "") .. line) end
+				if fs.append then
+					fs.append(path, line)
+				else
+					fs.write(path, (fs.exists(path) and fs.read(path) or "") .. line)
+				end
 			end)
-			if not ok then self.disabled = true; if onWarning then onWarning("Source checkpoint disabled: " .. tostring(failure)) end end
+			if not ok then
+				self.disabled = true
+				if onWarning then
+					onWarning("Source checkpoint disabled: " .. tostring(failure))
+				end
+			end
 			return ok
 		end
 		return cache
@@ -2131,11 +2356,13 @@ do
 		local descriptors = {}
 		for number, item in ipairs(map.entries) do
 			if yieldIfDue then yieldIfDue() end
-			local encoded, children = base64Encode(item.data), {}
-			for offset = 1, #encoded, 60000 do
-				children[#children + 1] = { name = "p" .. (#children + 1), source = "return " .. string.format("%q", string.sub(encoded, offset, offset + 59999)), children = {} }
-			end
-			local source = "local entry = {key=" .. string.format("%q", item.key) .. ",bytes=" .. #item.data .. ",checksum=" .. string.format("%q", SaveTools.checksum(item.data)) .. "}\n"
+            local children={}
+            for offset=1,#item.data,45000 do
+                local encoded=base64Encode(string.sub(item.data,offset,offset+44999))
+                children[#children+1]={name="p"..(#children+1),source="return "..string.format("%q",encoded),children={}}
+                if yieldIfDue then yieldIfDue() end
+            end
+			local source = "local entry = {key=" .. string.format("%q", item.key) .. ",bytes=" .. #item.data .. ",checksum=" .. string.format("%q", SaveTools.checksum(item.data,yieldIfDue)) .. "}\n"
 				.. "function entry.ReadBase64() local parts={} for i=1," .. #children .. " do parts[i]=require(assert(script:FindFirstChild('p'..i))) end return table.concat(parts) end\n"
 				.. "return entry\n"
 			descriptors[#descriptors + 1] = { name = "fragment" .. number, source = source, children = children }
@@ -2496,7 +2723,12 @@ end
 local function createSaveProgress(clock, render, yieldFrame, getBytes, yieldInterval)
 	local progress = { phase = "Preparing", detail = "", values = 0 }
 	local lastRender, lastYield = -math.huge, clock()
-	yieldInterval = yieldInterval or 0.1
+	yieldInterval = tonumber(yieldInterval) or 0.008
+	if yieldInterval ~= yieldInterval or yieldInterval <= 0 then
+		yieldInterval = 0.008
+	end
+	yieldInterval = math.clamp and math.clamp(yieldInterval, 0.001, 0.05)
+		or math.max(0.001, math.min(0.05, yieldInterval))
 	function progress:Refresh(force)
 		local now = clock()
 		if force or now - lastRender >= 0.25 then
@@ -6157,7 +6389,7 @@ end
 --- @field mode string -- What to save. `optimized` saves the most important services (Workspace, Players, Lighting, ReplicatedStorage, StarterGui, and others). `full` saves everything under `game`. `scripts` saves only the top-level parts that contain a [LuaSourceContainer] (a script object). It saves the whole part, not just the script. Any other value saves only `ExtraInstances` (and `Object`, if set). If `Object` is set, `optimized` becomes `full`. ___Default:___ `optimized`
 --- @field Binary boolean -- Save a binary file (`.rbxl`/`.rbxm`) instead of an XML file (`.rbxlx`/`.rbxmx`). Binary files are smaller and load faster. If the executor cannot write binary data correctly, the script uses XML. Set the old option `XML = true` to force XML. ___Default:___ true
 --- @field CompressionMode string | boolean -- How to compress (make smaller) the binary file: `"zstd"`, `"lz4"`, or `false` for no compression. `true` means `"zstd"`. The old option `DisableCompression = true` means `false`. ___Default:___ `"zstd"`
---- @field CompressionLevel number -- Compression level for zstd, from -7 to 22. A higher level makes a smaller file but takes longer. This is ignored for lz4 and when compression is off. ___Default:___ 9
+--- @field CompressionLevel number -- Compression level for zstd, from -7 to 22. A higher level makes a smaller file but takes longer. This is ignored for lz4 and when compression is off. ___Default:___ 3
 --- @field FilePath string | false -- File name to save to. You can include a folder. If the name has no extension, the script adds one based on `Binary` and `IsModel`. If you set this, the script overwrites an existing file and ignores `AvoidFileOverwrite`. ___Default:___ false
 --- @field SafeMode boolean -- Disconnect the LocalPlayer from the game when saving starts. This turns on `KillAllScripts` and `BoostFPS` unless you set them yourself. **HIGHLY RECOMMENDED.** ___Default:___ false
 --- @field KillAllScripts boolean -- Close or disable other running scripts before saving. `SafeMode` turns this on. Some games stop responding to input after this. That is normal. **HIGHLY RECOMMENDED.** ___Default:___ false
@@ -6208,6 +6440,7 @@ end
 --- @field IgnoreDefaultProperties boolean -- Skip properties that already have the default value for their class. This only affects XML output. Binary output does not use this option. ___Default:___ true
 --- @field IgnorePropertiesOfNotScriptsOnScriptsMode boolean -- Only in `scripts` mode: save properties for [LuaSourceContainer]s and skip properties for all other objects. This does nothing in other modes. ___Default:___ false
 --- @field IgnoreDefaultPlayerScripts boolean -- Skip Roblox's default player scripts (`PlayerModule`, `BubbleChat`, `ChatScript`, `PlayerScriptsLoader`, `RbxCharacterSounds`). This can stop some executors from crashing during decompile. ___Default:___ false
+--- @field WorkTimeBudget number -- Seconds of cooperative work between frame yields, independent of ShowStatus. Clamped to 0.001-0.05. ___Default:___ 0.008
 --- @field SaveCacheInterval number -- How much XML data the script holds in memory while saving. Lower values update the status more often but are slower. This does not write to disk. When `KillAllScripts` is on, this also sets the script timeout between 20 and 30 seconds. ___Default:___ 0x1600 * 10
 --- @field SharedBinaryStrings boolean -- Store the same binary data (meshes, images, ...) only once in the file. This makes saves with repeated data smaller. Files with all unique data can get slightly bigger. This is not an official Roblox format, but Studio can still open the file. ___Default:___ false
 --- @field TreatUnionsAsParts boolean -- Change all [PartOperation]s (unions and intersections) into [Part]s. **RISKY:** you lose the merged shape, but executors that cannot read unions will still show visible parts. ___Default:___ false
@@ -6344,7 +6577,7 @@ local function synsaveinstance(...)
 		mode = "optimized",
 		Binary = true,
 		CompressionMode = "zstd",
-		CompressionLevel = 9,
+		CompressionLevel = 3,
 		Decompile = true,
 		DecompileTimeout = 10,
 		DecompileJobless = false,
@@ -6358,6 +6591,7 @@ local function synsaveinstance(...)
         SaveReport = true,
         Resume = true,
         ResumeOnly = false,
+        WorkTimeBudget = 0.008,
         TerrainRegions = false,
 		FormatSource = true,
 		GuessVariableNames = true,
@@ -7171,7 +7405,7 @@ local function synsaveinstance(...)
             end
             StatusText.Text = label
         end
-    end, yieldFrame, function() return totalsize end, OPTIONS.ShowStatus and 0.1 or 10)
+    end, yieldFrame, function() return totalsize end, OPTIONS.WorkTimeBudget)
     local function yieldIfDue()
         saveProgress:Refresh(false)
     end
@@ -7310,7 +7544,7 @@ local function synsaveinstance(...)
     if OPTIONS.Resume and checkpointFS then
         local ok, cache = pcall(SaveTools.scriptCache, checkpointFS,
             USSI_FOLDER .. "SOURCE_" .. game.PlaceId .. ".jsonl", encodeJSON, decodeJSON, base64encode,
-            function(message) report:Warn(message) end)
+            function(message) report:Warn(message) end, yieldIfDue)
         if ok then persistentSourceCache = cache else report:Warn("Source checkpoint unavailable: " .. tostring(cache)) end
     end
     local reservedSavePath, ownsCheckpoint = placename, false
@@ -7502,7 +7736,7 @@ local function synsaveinstance(...)
 		local userSource = SourceCache and SourceCache[instance] -- * SourceCache option: user-supplied source wins over decompiling
 		if userSource then
 			report:Count("providedSources", instance)
-			return formatScriptSource(userSource, true, instance, true, OPTIONS.AnnotateGuessedNames)
+			return formatScriptSource(userSource, true, instance, true, OPTIONS.AnnotateGuessedNames, yieldIfDue)
 		end
 		local value
 		local linkedKey
@@ -7587,7 +7821,7 @@ local function synsaveinstance(...)
 			.. value
 
 		-- Readability is mandatory; caller-supplied options cannot disable it.
-		return formatScriptSource(value, true, instance, true, OPTIONS.AnnotateGuessedNames)
+		return formatScriptSource(value, true, instance, true, OPTIONS.AnnotateGuessedNames, yieldIfDue)
 	end
 
 	local function replaceClassName(instance, InstanceName, ClassName)
@@ -9134,9 +9368,9 @@ local function synsaveinstance(...)
 		end
 		ctx.mainRoots = mainRoots
 
-		local chunks = OPTIONS.Binary and emitBinary(ctx) or emitXML(ctx)
-
-		attributeRefOfHandle = nil
+        local chunks = OPTIONS.Binary and emitBinary(ctx) or emitXML(ctx)
+        ctx=nil
+        attributeRefOfHandle = nil
 
 		if OPTIONS.ReadMe then
 			stampElapsed(chunks, os.clock() - elapse_t)
@@ -9151,6 +9385,9 @@ local function synsaveinstance(...)
                 binary = OPTIONS.Binary, report = report.data, validation = report.data.validation, yieldIfDue = yieldIfDue,
                 progress = function(phase, detail) saveProgress:SetPhase(phase, detail, false) end,
             })
+            table.clear(chunks)
+            chunks=nil
+            yieldFrame()
             report.data.validation = SaveTools.resumeOutput(checkpointFS, USSI_FOLDER, outputPointer, encodeJSON, journal, yieldIfDue,
                 function(phase, detail) saveProgress:SetPhase(phase, detail, false) end)
             SaveTools.cleanJournal(checkpointFS, USSI_FOLDER, outputPointer, journal)
@@ -9161,10 +9398,10 @@ local function synsaveinstance(...)
 		elseif Callback then
 			Callback(table.concat(chunks), chunks, report.data)
 		elseif OPTIONS.AlternativeWritefile and appendfile then
-			-- Batch chunks into ~4MB appends: sizes come from #chunk, so nothing
+			-- Batch chunks into ~1MB appends: sizes come from #chunk, so nothing
 			-- is joined until a batch actually flushes. A whole-file concat would
 			-- overflow on large places.
-			local SEGMENT_SIZE = 4145728
+			local SEGMENT_SIZE = 1048576
 			local batch, batchSize, written = {}, 0, 0
 
 			local function flush()
@@ -9217,6 +9454,11 @@ local function synsaveinstance(...)
 				table.concat(chunks)
 			)
 		end
+        if not (CopyToClipboard or Callback) then
+            table.clear(chunks)
+            chunks=nil
+            yieldFrame()
+        end
         if not (CopyToClipboard or Callback) and readfile then
             local raw = readfile(placename)
             assert(#raw == report.data.validation.bytes and SaveTools.checksum(raw, yieldIfDue) == report.data.validation.checksum,
