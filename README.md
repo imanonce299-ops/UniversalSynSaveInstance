@@ -2,13 +2,14 @@
 
 # Loadstring
 
-The terrain and live progress changes are currently on the PR branch. This loader
-runs that branch directly; a loader pointing at `main` will use the old version
-until the PR is merged.
+This loader runs a fixed version of the exporter, including the terrain and
+readability changes on the PR. Its four executable dependency downloads are also
+pinned to reviewed commits in repositories owned by `imanonce299-ops`.
+See [DEPENDENCIES.md](DEPENDENCIES.md) for the copies and review scope.
 
 ```lua
 local Params = {
- RepoURL = "https://raw.githubusercontent.com/imanonce299-ops/UniversalSynSaveInstance/codex/luau-source-formatter/",
+ RepoURL = "https://raw.githubusercontent.com/imanonce299-ops/UniversalSynSaveInstance/12b32d616706b16da063025b3111f778c6845065/",
  SSI = "saveinstance",
 }
 local synsaveinstance = loadstring(game:HttpGet(Params.RepoURL .. Params.SSI .. ".luau", true), Params.SSI)()

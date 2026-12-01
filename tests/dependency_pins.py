@@ -20,4 +20,7 @@ executable = re.sub(r"--\[(=*)\[.*?\]\1\]", "", source, flags=re.S)
 downloads = re.findall(r'loadstring\(\s*game:HttpGet\(\s*"([^"]+)"', executable)
 assert set(downloads) == expected, downloads
 assert len(downloads) == 4
+for path in ("saveinstance.lua", "README.md"):
+    loader = (root / path).read_text(encoding="utf-8")
+    assert re.search(r'RepoURL = "https://raw\.githubusercontent\.com/imanonce299-ops/UniversalSynSaveInstance/[0-9a-f]{40}/"', loader), path
 print("4 executable dependency downloads use reviewed commits in owned repositories")
