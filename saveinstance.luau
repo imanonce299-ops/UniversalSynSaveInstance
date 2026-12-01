@@ -6475,7 +6475,7 @@ end
 --- @field ResumeOnly boolean -- Recover a prepared output checkpoint without collecting a new snapshot; error if none is ready. ___Default:___ false
 --- @field TerrainRegions {Region3} | false -- Optional world-space regions for public-API voxel tables, including expanded terrain. Native/fragment capture still covers all available terrain. Table coverage is explicitly marked as requested regions. ___Default:___ false
 --- @field SaveTerrainData boolean -- Add TerrainData with a native snapshot, expanded terrain fragment archive when readable, and voxel tables from SmoothGrid v1 or explicit TerrainRegions. Captures terrain available to this process; streaming may limit clients. No map bounds are needed. Reports unavailable data in module metadata. ___Default:___ true
---- @field ReadMe boolean -- Add a README script to the save. It contains save details (place ID, date, time, platform, executor, recovered scripts, warnings) and tips. ___Default:___ true
+--- @field ReadMe boolean -- Deprecated compatibility option; ignored. The exporter no longer generates a README script. ___Default:___ false
 --- @field Decompile boolean -- Turn the compiled script back into source code (decompile). This replaces the `Source` of each [LuaSourceContainer] with decompiled code. If this is off, `Source` says decompiling is disabled. ___Default:___ true
 --- @field SaveBytecode boolean -- If the executor supports `getscriptbytecode`, add the compiled script data (bytecode) to `Source` as a comment. You can decompile it later. This respects `DecompileIgnore`. ___Default:___ false
 --- @field DecompileTimeout number -- How many seconds one decompile call can take. If it takes longer, the script stops waiting and writes a timeout message in `Source`. Set to -1 to disable the timeout. ___Default:___ 10
@@ -6697,7 +6697,7 @@ local function synsaveinstance(...)
 		ShutdownWhenDone = false,
 		AntiIdle = true,
 		Anonymous = false,
-		ReadMe = true,
+		ReadMe = false,
 		SaveTerrainData = true,
 		FilePath = false,
 		AvoidFileOverwrite = true,
@@ -7149,18 +7149,7 @@ local function synsaveinstance(...)
 
 	local SharedBinaryStrings = OPTIONS.SharedBinaryStrings
 
-	local ToSaveList, ldecompile, placename, elapse_t, SaveNotCreatableWillBeEnabled, RecoveredScripts, FlattenedInfo
-
-	if OPTIONS.ReadMe then
-		RecoveredScripts = {}
-		FlattenedInfo = {}
-	end
-
-	if Object == game then
-		OPTIONS.mode = "full"
-		Object = nil
-		IsModel = nil
-	end
+	local ToSaveList, ldecompile, placename, elapse_t, SaveNotCreatableWillBeEnabled
 
 	local function isLuaSourceContainer(instance)
 		return instance:IsA("LuaSourceContainer")
@@ -7843,9 +7832,6 @@ local function synsaveinstance(...)
 			chain[#chain + 1] = parent
 			walk = parent
 		end
-		if recoveredAssetId and RecoveredScripts then
-			table.insert(RecoveredScripts, instance:GetFullName())
-		end
 
 		local isLocalScript = instance:IsA("LocalScript")
 		if
@@ -8374,9 +8360,6 @@ local function synsaveinstance(...)
 				if entries[child] then
 					local kids = entries[target].children
 					kids[#kids + 1] = child
-					if FlattenedInfo and child.Parent ~= target then
-						FlattenedInfo[target] = true
-					end
 				end
 				i += 1
 			end
@@ -9197,187 +9180,6 @@ local function synsaveinstance(...)
             report.data.counts.nilInstances = #nil_instances
 		end
 
-		local ELAPSED_PLACEHOLDER = "@@ELAPSED" .. string.gsub(service.HttpService:GenerateGUID(false), "-", "") .. "@@"
-		local ELAPSED_WIDTH = "%-" .. #ELAPSED_PLACEHOLDER .. "s"
-
-		local function stampElapsed(chunks, seconds)
-			local repl = string.format(ELAPSED_WIDTH, string.format("%.6f seconds", seconds))
-			if #repl ~= #ELAPSED_PLACEHOLDER then
-				return
-			end
-			for i, chunk in chunks do
-				local at = string.find(chunk, ELAPSED_PLACEHOLDER, 1, true)
-				if at then
-					chunks[i] = string.sub(chunk, 1, at - 1) .. repl .. string.sub(chunk, at + #ELAPSED_PLACEHOLDER)
-					return
-				end
-			end
-		end
-
-		local readmeExtra
-		if OPTIONS.ReadMe then
-			local binaryNote = ""
-			if not OPTIONS.Binary then
-				binaryNote = [[
-		You saved as XML, not Binary (rbxl). To convert: FILE -> Save to File As, name it .rbxl. This keeps the binary format and preserves properties ignored by IgnoreDefaultProperties.
-
-]]
-			end
-
-			local helpText = [[
-		ServerStorage, ServerScriptService and Server Scripts are IMPOSSIBLE to save because of FilteringEnabled.
-
-		Images, meshes, textures, sounds etc. failed to load or look invisible? Those assets are private. Try https://github.com/kartFr/Asset-Reuploader or similar.
-
-		Player doesn't spawn? Move or delete the scripts in StarterPlayer, then run game:GetService("Players").CharacterAutoLoads = true
-		Use "Play Here" instead of "Play" to spawn where your Camera is.
-
-		GUI missing from StarterGui? Save again with IsolatePlayers = true, then check Players/<LocalPlayer>/PlayerGui.
-
-		Chat broken? Delete everything in TextChatService/Chat, or run game:GetService("Chat"):ClearAllChildren() game:GetService("TextChatService"):ClearAllChildren()
-
-		Union/MeshPart collisions broken? Run this in the Studio Command Bar:
-
-
-		local C = game:GetService("CoreGui")
-		local E = Enum.CollisionFidelity:GetEnumItems()
-		local O = {}
-
-		for _, v in game:GetDescendants() do
-			if v:IsA("TriangleMeshPart") and not v:IsDescendantOf(C) then
-				local c = v.CollisionFidelity
-				O[v] = c
-				v.CollisionFidelity = E[1] ~= c and E[1] or E[2]
-			end
-		end
-
-		for v, c in O do
-			v.CollisionFidelity = c
-		end
-		print("Done")
-
-		Camera stuck? Run this in the Studio Command Bar:
-
-		workspace.CurrentCamera.CameraType = Enum.CameraType.Fixed
-
-		Or destroy the Camera.
-
-		Settings:
-		]]
-
-			local platformName = select(
-				2,
-				pcall(function()
-					return service.UserInputService:GetPlatform().Name --  -- Won't work on lvl 2 execs but we can safely assume they're on PC (and likely Windows)
-				end)
-			) or "Unknown"
-
-			local executorName = identify_executor and table.concat({ identify_executor() }, " ") or "Unknown"
-
-			local metaFooter = table.concat({
-				"\n\n\t\tElapsed time: ",
-				ELAPSED_PLACEHOLDER,
-				"\n\t\tDate (UTC): ",
-				DateTime.now():FormatUniversalTime("LL LTS", "en-gb"),
-				" PlaceId: ",
-				tostring(game.PlaceId),
-				" PlaceVersion: ",
-				tostring(game.PlaceVersion),
-				" Client Version: ",
-				FULL_VERSION,
-				" Platform: ",
-				platformName,
-				" Executor: ",
-				executorName,
-			})
-
-			readmeExtra = register_extra("README", nil, nil, "Script", function()
-				local recoveredNote = ""
-				if #RecoveredScripts ~= 0 then
-					recoveredNote = "\t\tIMPORTANT: Original Source of these Scripts was RECOVERED: "
-						.. service.HttpService:JSONEncode(RecoveredScripts)
-						.. "\n\n"
-				end
-
-				local flattenedNote = ""
-				if next(FlattenedInfo) then
-					local seen, paths = {}, {}
-					for anchor in FlattenedInfo do
-						local top = anchor
-						while top.Parent and top.Parent.Name == anchor.Name do
-							top = top.Parent
-						end
-						local path = top:GetFullName()
-						if not seen[path] then
-							seen[path] = true
-							paths[#paths + 1] = path
-						end
-					end
-					flattenedNote = `\t\tNOTE: instances nested deeper than {MaxDepth} levels were moved up under their depth-{MaxDepth} ancestor (nothing deleted): {table.concat(paths, ", ")}\n\n`
-				end
-
-				local failedTypes, crashTypes = {}, {}
-				for datatype, state in GHP do
-					if state == "crashed" then
-						table.insert(crashTypes, datatype)
-					elseif state == "failed" then
-						table.insert(failedTypes, datatype)
-					end
-				end
-				table.sort(failedTypes)
-				table.sort(crashTypes)
-
-				local ghpFailureHeader = ""
-				if #failedTypes > 0 or #crashTypes > 0 then
-					ghpFailureHeader ..= [[
-		!! GETHIDDENPROPERTY ISSUES !!
-		Your executor's gethiddenproperty couldn't read these types, so data may be missing or wrong.
-		Tell your executor's developers. Affected types:
-		]]
-					if #failedTypes > 0 then
-						ghpFailureHeader ..= "\t\tFailed reads: " .. service.HttpService:JSONEncode(failedTypes) .. "\n"
-					end
-					if #crashTypes > 0 then
-						ghpFailureHeader ..= "\t\tCrashed a previous run (now skipped): " .. service.HttpService:JSONEncode(
-							crashTypes
-						) .. "\n"
-					end
-					ghpFailureHeader ..= "\n"
-				end
-
-				local writerFailureHeader = ""
-				if writerFallback == "writefile" then
-					writerFailureHeader = [[
-		!! FILE WRITER ISSUES !!
-		Your executor's appendfile can't store data faithfully - it can SILENTLY CORRUPT or SHORTEN the file - so this save used writefile instead.
-		Tell your executor's developers.
-
-]]
-				elseif writerFallback == "xml" then
-					writerFailureHeader = [[
-		!! FILE WRITER ISSUES !!
-		Your executor's file functions can't store data faithfully, so a binary save would be CORRUPT - this save used XML (.rbxlx) instead.
-		Tell your executor's developers.
-
-]]
-				end
-
-				return table.concat({
-					"--[[\n",
-					"\t\tThank you for using UniversalSynSaveInstance (Join to Copy Games) https://discord.gg/wx4ThpAsmw\n\n",
-					recoveredNote,
-					flattenedNote,
-					ghpFailureHeader,
-					writerFailureHeader,
-					binaryNote,
-					helpText,
-					service.HttpService:JSONEncode(OPTIONS),
-					metaFooter,
-					"\n]]",
-				})
-			end)
-		end
-
         if OPTIONS.SaveReport then
             local reportExtra = register_extra("SaveReport", nil, nil, "ModuleScript", function()
                 local json = encodeJSON(report.data)
@@ -9422,13 +9224,6 @@ local function synsaveinstance(...)
 				end
 			end
 			extra.collectedRoots = kept
-		end
-
-		if readmeExtra then
-			local readmeEntry = ctx.entries[readmeExtra.roots[1]]
-			if readmeEntry then
-				readmeEntry.deferLast = true -- emitBinary encodes this bucket after all others
-			end
 		end
 
 		-- Detach claimed subtrees. Mutates ctx, so it has to run before
@@ -9478,9 +9273,6 @@ local function synsaveinstance(...)
         ctx=nil
         attributeRefOfHandle = nil
 
-		if OPTIONS.ReadMe then
-			stampElapsed(chunks, os.clock() - elapse_t)
-		end
 
         saveProgress:SetPhase("Validating output", "framing and checksums", true)
         report.data.validation = SaveTools.validateOutput(chunks, OPTIONS.Binary, yieldIfDue)

@@ -428,3 +428,8 @@ of Workspace in both binary and XML output. If an export otherwise excludes
 Workspace, the exporter adds an empty serialized Workspace container for these
 artifacts without traversing the live map. Parenting changes only the exported
 hierarchy. The JSON sidecar report stays beside the output file.
+
+The exporter no longer generates a `README` Script. The old `ReadMe` option is
+retained for compatibility and ignored, including `ReadMe = true`. Save details
+remain available through `Workspace.SaveReport`, the final JSON sidecar, and
+`USSI.LastReport`. Existing game scripts named README are still exported normally.
