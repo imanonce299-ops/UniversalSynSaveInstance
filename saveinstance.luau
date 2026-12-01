@@ -2861,7 +2861,7 @@ do
 	local filename = "StreamBuffer"
 
 	StreamBuffer = loadstring(
-		game:HttpGet("https://raw.githubusercontent.com/rbxlx/SomeHub/main/" .. filename .. ".luau", true),
+		game:HttpGet("https://raw.githubusercontent.com/imanonce299-ops/SomeHub/5707267b4e091f550e67da98a7e050106324770e/StreamBuffer.luau", true),
 		filename
 	)()
 end
@@ -2872,7 +2872,7 @@ do
 
 	local finder
 	finder, global_container = loadstring(
-		game:HttpGet("https://raw.githubusercontent.com/rbxlx/SomeHub/main/" .. filename .. ".luau", true),
+		game:HttpGet("https://raw.githubusercontent.com/imanonce299-ops/SomeHub/5707267b4e091f550e67da98a7e050106324770e/UniversalMethodFinder.luau", true),
 		filename
 	)()
 
@@ -9877,7 +9877,7 @@ local function synsaveinstance(...)
 			pcall(function()
 				local rbxcrypt_b64 = loadstring(
 					game:HttpGet(
-						"https://raw.githubusercontent.com/daily3014/rbx-algorithms/refs/heads/main/src/Encoding/Base64.luau",
+						"https://raw.githubusercontent.com/imanonce299-ops/rbx-algorithms/468dde82bdba89176157dcec90ba503b7046f5b3/src/Encoding/Base64.luau",
 						true
 					),
 					"Base64"
@@ -10001,7 +10001,7 @@ local function synsaveinstance(...)
 			local llz4_compress
 			pcall(function()
 				local llz4 = loadstring(
-					game:HttpGet("https://raw.githubusercontent.com/RiskoZS/llz4/refs/heads/main/llz4.luau", true),
+					game:HttpGet("https://raw.githubusercontent.com/imanonce299-ops/llz4/57d869215b7a061121f5492ecff245989638816a/llz4.luau", true),
 					"llz4"
 				)()
 				llz4_compress = llz4.compress
