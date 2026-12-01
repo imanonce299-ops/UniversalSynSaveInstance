@@ -20,7 +20,7 @@ def section(start, end):
     a = source.index(start)
     return source[a:source.index(end, a)]
 
-helpers = section('-- BEGIN SAVE TOOLS', '-- END SAVE TOOLS') + '\n' + section('-- BEGIN ASSET CONTENT MAP', '-- END ASSET CONTENT MAP')
+helpers = section('    -- BEGIN WORKSPACE EXTRA PARENTING', '    -- END WORKSPACE EXTRA PARENTING') + '\n' + section('-- BEGIN SAVE TOOLS', '-- END SAVE TOOLS') + '\n' + section('-- BEGIN ASSET CONTENT MAP', '-- END ASSET CONTENT MAP')
 references = section('local function zigzag32(', 'local function splitU64(') + section('local function writeRefPlane(', '-- Encoder factories')
 binary_codecs = section('local Binary_Encoders = {', '\t["bool"] =') + '\n}\n'
 emitters = section('\tlocal function emitBinary(ctx)', '\tlocal function save_game()')
@@ -217,13 +217,57 @@ print('BINARY_HEX '..hex(savedBinary))
 print('XML_HEX '..hex(xmlBytes))
 print('BINARY_HASH '..SaveTools.checksum(savedBinary))
 '''.replace('RESUME_PRELUDE', resume_prelude)
+
+tests += r'''
+local function hierarchyCase(useFallback)
+    local target={Name='Workspace',ClassName='Workspace'}
+    local nilFolder={Name='Nil Instances',ClassName='Folder'}
+    local captured={Name='Captured',ClassName='Folder'}
+    local reportItem={Name='SaveReport',ClassName='ModuleScript'}
+    local entries={}
+    local function entry(node,class,parent,children)
+        entries[node]={class=class,tag=class,propClass=class,parent=parent,children=children or {},
+            propsOnly=true,override={Properties={Name=node.Name}}}
+    end
+    entry(target,'Workspace')
+    entry(nilFolder,'Folder',nil,{captured})
+    entry(captured,'Folder',nilFolder)
+    entry(reportItem,'ModuleScript')
+    local ctx={entries=entries,refs={[target]=0,[nilFolder]=1,[captured]=2,[reportItem]=3},
+        ordered={target,nilFolder,captured,reportItem},roots={target,nilFolder,reportItem},
+        mainRoots={target,nilFolder,reportItem},classList={workspace={target},folders={nilFolder,captured},report={reportItem}},
+        instCount=4,instTypeCount=3}
+    local extras={{exportParent='Workspace',collectedRoots={nilFolder}},{exportParent='Workspace',collectedRoots={reportItem}}}
+    parentWorkspaceExtras(ctx,extras,useFallback and {} or target,useFallback and target or nil)
+    assert(entries[nilFolder].parent==target and entries[reportItem].parent==target)
+    assert(entries[captured].parent==nilFolder)
+    assert(#entries[target].children==2 and #ctx.mainRoots==1 and ctx.mainRoots[1]==target)
+    assert(#extras[1].collectedRoots==0 and #extras[2].collectedRoots==0)
+    ClassList.Workspace={Service=true};ClassList.Folder={}
+    totalsize=0
+    OPTIONS.Binary=true
+    local bytes=table.concat(emitBinary(ctx))
+    assert(SaveTools.validateOutput({bytes},true).instances==4)
+    totalsize=0
+    OPTIONS.Binary=false
+    local xml=table.concat(emitXML(ctx))
+    assert(SaveTools.validateOutput({xml},false).instances==4)
+    return bytes,xml
+end
+local normalBinary,normalXML=hierarchyCase(false)
+local fallbackBinary,fallbackXML=hierarchyCase(true)
+assert(normalBinary==fallbackBinary and normalXML==fallbackXML)
+local function extraHex(value)return (value:gsub('.',function(char)return string.format('%02x',char:byte())end))end
+print('PARENTS_BINARY_HEX '..extraHex(normalBinary))
+print('PARENTS_XML_HEX '..extraHex(normalXML))
+'''
 program = helpers + '\n' + setup + '\n' + references + binary_codecs + '\nBinary_Encoders.BinaryString=Binary_Encoders.string\n' + emitters + '\n' + tests
 # An explicit intermediate file in the workspace, outside the repository.
 target = root.parent / 'serializer_integration.luau'
 target.write_text(program, encoding='utf-8')
 result = subprocess.run([sys.argv[1], str(target)], check=True, capture_output=True, text=True)
 lines = result.stdout.splitlines()
-output = {line.split(' ', 1)[0]: line.split(' ', 1)[1] for line in lines if line.startswith(('BINARY_HEX ', 'XML_HEX ', 'BINARY_HASH '))}
+output = {line.split(' ', 1)[0]: line.split(' ', 1)[1] for line in lines if line.startswith(('BINARY_HEX ', 'XML_HEX ', 'BINARY_HASH ', 'PARENTS_BINARY_HEX ', 'PARENTS_XML_HEX '))}
 binary = bytes.fromhex(output['BINARY_HEX'])
 assert struct.unpack_from('<II', binary, 16) == (3, 3)
 assert f'{zlib.adler32(binary):08x}' == output['BINARY_HASH']
@@ -241,3 +285,30 @@ assert asset_map is not None
 entries = json.loads(asset_map.text)
 assert entries[0]['key'] == 'L3;0,0,0;N4' and base64.b64decode(entries[0]['data']) == b'VXFG\x00\xff'
 print('Passed real Luau emitter/recovery integration and independent Python XML/binary/checksum verification')
+
+parent_tree=ET.fromstring(bytes.fromhex(output['PARENTS_XML_HEX']))
+roots=parent_tree.findall('./Item')
+assert len(roots)==1 and roots[0].attrib['class']=='Workspace'
+children={item.find('./Properties/string[@name="Name"]').text:item for item in roots[0].findall('./Item')}
+assert set(children)=={'Nil Instances','SaveReport'}
+assert children['Nil Instances'].find('./Item/Properties/string[@name="Name"]').text=='Captured'
+parent_binary=bytes.fromhex(output['PARENTS_BINARY_HEX'])
+position=32
+while position<len(parent_binary):
+    name,compressed,length,reserved=struct.unpack_from('<4sIII',parent_binary,position)
+    if name==b'PRNT':
+        payload=parent_binary[position+16:position+16+length]
+        count=struct.unpack_from('<I',payload,1)[0]
+        def plane(offset):
+            values=[];previous=0
+            for index in range(count):
+                word=int.from_bytes(bytes(payload[offset+lane*count+index] for lane in range(4)),'big')
+                previous+=(word>>1)^-(word&1)
+                values.append(previous)
+            return values
+        assert count==4 and plane(5)==[0,1,2,3] and plane(5+4*count)==[-1,0,1,0]
+        break
+    position+=16+length
+else:
+    raise AssertionError('Missing PRNT chunk')
+print('Passed Workspace parenting in actual binary/XML emitters and independent parent-tree checks')

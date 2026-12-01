@@ -8384,13 +8384,14 @@ local function synsaveinstance(...)
 		end
 
 		local roots_kept = table.create(#roots)
-		for _, root in roots do
-			recur(root, nil, nil, 1)
-			drainDeferred()
-			if entries[root] then
-				roots_kept[#roots_kept + 1] = root
-			end
-		end
+        for _, root in roots do
+            local override=InstancesOverrides[root]
+            if not (override and override.__FallbackFor and entries[override.__FallbackFor] and entries[override.__FallbackFor].class == "Workspace") then
+                recur(root,nil,nil,1)
+                drainDeferred()
+                if entries[root] then roots_kept[#roots_kept+1]=root end
+            end
+        end
 		ctx.roots = roots_kept
 
 		return ctx
@@ -8399,10 +8400,10 @@ local function synsaveinstance(...)
 	local temporaryTerrainSnapshots = {}
 	local pendingExtras = {}
 
-	local function register_extra(name, instanceOrTable, saveProps, customClassName, source)
+	local function register_extra(name, instanceOrTable, saveProps, customClassName, source, exportParent)
 		customClassName = customClassName or "Folder"
 		local properties = { Name = name, Source = source }
-		local extra = { customClassName = customClassName, properties = properties }
+		local extra = { customClassName = customClassName, properties = properties, exportParent = exportParent }
 
 		if instanceOrTable and saveProps and type(instanceOrTable) ~= "table" then
 			local existing = InstancesOverrides[instanceOrTable]
@@ -8434,6 +8435,28 @@ local function synsaveinstance(...)
 		pendingExtras[#pendingExtras + 1] = extra
 		return extra
 	end
+
+    -- BEGIN WORKSPACE EXTRA PARENTING
+    local function parentWorkspaceExtras(ctx, extras, liveWorkspace, fallbackWorkspace)
+        local moved={}
+        for _,extra in extras do
+            if extra.exportParent=="Workspace" then
+                local existing=ctx.entries[liveWorkspace]
+                local target=existing and existing.class=="Workspace" and liveWorkspace or fallbackWorkspace
+                local parent=assert(ctx.entries[target],"Missing exported Workspace for generated artifacts")
+                for _,root in extra.collectedRoots do
+                    local entry=assert(ctx.entries[root],"Missing generated artifact entry")
+                    entry.parent=target
+                    if not moved[root] then parent.children[#parent.children+1]=root; moved[root]=true end
+                end
+                extra.collectedRoots={}
+            end
+        end
+        for _,roots in {ctx.roots,ctx.mainRoots} do
+            for index=#roots,1,-1 do if moved[roots[index]] then table.remove(roots,index) end end
+        end
+    end
+    -- END WORKSPACE EXTRA PARENTING
 
 	local function emitBinary(ctx)
         saveProgress:SetPhase("Encoding binary", "", true)
@@ -9170,7 +9193,7 @@ local function synsaveinstance(...)
 					nil_instances_size += 1
 				end
 			end
-			register_extra("Nil Instances", nil_instances)
+			register_extra("Nil Instances", nil_instances, nil, nil, nil, "Workspace")
             report.data.counts.nilInstances = #nil_instances
 		end
 
@@ -9362,7 +9385,7 @@ local function synsaveinstance(...)
                 while string.find(json, "]" .. equals .. "]", 1, true) do equals = equals .. "=" end
                 return "-- Collection report. Final validation is in the .report.json sidecar and USSI.LastReport.\nreturn game:GetService('HttpService'):JSONDecode(["
                     .. equals .. "[" .. json .. "]" .. equals .. "])"
-            end)
+            end, "Workspace")
             InstancesOverrides[reportExtra.roots[1]].__DeferLast = true
         end
 
@@ -9374,8 +9397,18 @@ local function synsaveinstance(...)
 			end
 		end
 
-		saveProgress:SetPhase("Collecting instances", "", true)
-		local ctx = collect(allRoots)
+        local workspaceFallback
+        for _,extra in pendingExtras do
+            if extra.exportParent == "Workspace" then
+                workspaceFallback={}
+                InstancesOverrides[workspaceFallback]={__ClassName="Workspace",__Virtual="Workspace",__Children={},
+                    __FallbackFor=workspace,Properties={Name="Workspace"}}
+                allRoots[#allRoots+1]=workspaceFallback
+                break
+            end
+        end
+        saveProgress:SetPhase("Collecting instances", "", true)
+        local ctx = collect(allRoots)
         report.data.counts.savedInstances = ctx.instCount
         report.data.status = "serializing"
 
@@ -9438,7 +9471,8 @@ local function synsaveinstance(...)
 				mainRoots[#mainRoots + 1] = root
 			end
 		end
-		ctx.mainRoots = mainRoots
+        ctx.mainRoots = mainRoots
+        parentWorkspaceExtras(ctx,pendingExtras,workspace,workspaceFallback)
 
         local chunks = OPTIONS.Binary and emitBinary(ctx) or emitXML(ctx)
         ctx=nil

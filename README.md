@@ -26,7 +26,7 @@ can still pause updates until the call returns.
 
 ## Save reports and output validation
 
-Each save embeds a `SaveReport` ModuleScript with collection details. File exports
+Each save embeds a `Workspace.SaveReport` ModuleScript with collection details. File exports
 also write `<output path>.report.json` with the **final** result. The most recent
 report is available immediately in the executor session:
 
@@ -104,7 +104,7 @@ files. Source checkpoints remain available for subsequent captures.
 
 `NilInstances` is always enabled, including model saves. `NilInstances = false`,
 case variations, and the `SaveNil` / `SaveNilInstances` aliases cannot disable it.
-Parentless objects are included in the `Nil Instances` container when the executor
+Parentless objects are included in the `Workspace.Nil Instances` container when the executor
 provides `getnilinstances`. This also enables the existing non-creatable-instance
 handling. Temporary terrain snapshots stay under `TerrainData` and are excluded
 from this second container.
@@ -422,3 +422,9 @@ Semicolon cleanup applies automatically to exported scripts. Quoted strings,
 long strings, and template contents retain their literal semicolons. On syntax
 the limited parser cannot classify, separators inside delimiters are retained
 conservatively. Raw source caches remain unchanged.
+
+The generated `Nil Instances` folder and `SaveReport` ModuleScript are children
+of Workspace in both binary and XML output. If an export otherwise excludes
+Workspace, the exporter adds an empty serialized Workspace container for these
+artifacts without traversing the live map. Parenting changes only the exported
+hierarchy. The JSON sidecar report stays beside the output file.
