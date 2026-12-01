@@ -96,7 +96,7 @@ local original = "if x then\nrun()\nend"
 equal(apply(original, false), original)
 equal(apply(original, true), "if x then\n\trun()\nend")
 local instance = {}
-equal(apply("local x=1;print(x)", true, instance), "local x = 1;\nprint(x)")
+equal(apply("local x=1;print(x)", true, instance), "local x = 1\nprint(x)")
 equal(
 	apply(original, function(source, object)
 		equal(source, original)
@@ -282,7 +282,7 @@ for _, input in ipairs({
 	equal(guess(renamed), renamed)
 end
 
-equal(apply("local u11=obj.Health;return u11", true, nil, true), "local health = obj.Health;\n\nreturn health")
+equal(apply("local u11=obj.Health;return u11", true, nil, true), "local health = obj.Health\n\nreturn health")
 equal(
 	apply("local u11=obj.Health;return u11", function(text)
 		return "-- custom\n" .. text
@@ -297,17 +297,17 @@ sourceEnv.ldecompile = function()
 end
 assert(
 	selectSource(instance):find(
-		"local completedEvents = context.PlayerData.completedEvents;\n\nreturn completedEvents",
+		"local completedEvents = context.PlayerData.completedEvents\n\nreturn completedEvents",
 		1,
 		true
 	)
 )
 sourceEnv.SourceCache = { [instance] = "local u3=context.PlayerData.completedEvents; return u3" }
-equal(selectSource(instance), "local completedEvents = context.PlayerData.completedEvents;\n\nreturn completedEvents")
+equal(selectSource(instance), "local completedEvents = context.PlayerData.completedEvents\n\nreturn completedEvents")
 equal(sourceEnv.SourceCache[instance], "local u3=context.PlayerData.completedEvents; return u3")
 
 local supplied = sourceEnv.SourceCache[instance]
-local expectedOutput = "local completedEvents = context.PlayerData.completedEvents;\n\nreturn completedEvents"
+local expectedOutput = "local completedEvents = context.PlayerData.completedEvents\n\nreturn completedEvents"
 for _, options in ipairs({
 	{},
 	{ FormatSource = false, GuessVariableNames = false },
@@ -488,4 +488,7 @@ renameFixture("local v7=obj.type; return v7", "local value=obj.type; return valu
 renameFixture("local v7={export=3}; return v7.export", "local data={export=3}; return data.export")
 renameFixture("for _,v in pairs(items) do local u7=v; print(u7) end", "for _,v in pairs(items) do local item=v; print(item) end")
 renameFixture("local u3={continue=function() return 3 end}; return u3.continue()", "local data={continue=function() return 3 end}; return data.continue()")
+equal(apply("local x=1;local y=2;return x+y;",true),"local x = 1\nlocal y = 2\n\nreturn x + y")
+equal(apply("local t={1;2;};return t[2];",true):find(";",1,true),nil)
+equal(apply(";;;",true),"")
 print(("Passed %d source formatter and name guessing checks"):format(checks))

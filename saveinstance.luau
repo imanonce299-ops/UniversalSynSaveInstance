@@ -215,7 +215,7 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName, lay
 		end
 	end
 	local cursor, scope = 1, { names = {} }
-	local conditionalRanges = {}
+	local conditionalRanges, tableSeparators = {}, {}
 	local function peek(offset)
 		return tokens[cursor + (offset or 0)]
 	end
@@ -311,6 +311,9 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName, lay
 					end
 					if not accept(",") and not accept(";") then
 						break
+					end
+					if tokens[cursor - 1].raw == ";" then
+						tableSeparators[tokens[cursor - 1].start] = true
 					end
 				end
 				take("}")
@@ -685,6 +688,9 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName, lay
 			if not accept(",") and not accept(";") then
 				break
 			end
+			if tokens[cursor - 1].raw == ";" then
+				tableSeparators[tokens[cursor - 1].start] = true
+			end
 		end
 		take("}")
 		return result
@@ -896,6 +902,13 @@ local function guessLuauVariableNames(source, lexemes, annotate, moduleName, lay
 		end
 	end
 	if layoutCandidates then
+		if layoutCandidates.semicolons then
+			local parsed = pcall(function()
+				block()
+				assert(not peek(), "Unclosed block")
+			end)
+			return source, tableSeparators, parsed
+		end
 		for index, token in ipairs(tokens) do
 			if layoutCandidates[token.start] then
 				cursor, scope = index, { names = {} }
@@ -1069,7 +1082,8 @@ local function formatLuauSource(
 	moduleName,
 	cleanComments,
 	normalizeTypes,
-	yieldIfDue
+	yieldIfDue,
+	stripSemicolons
 )
 	local lines, tokens, protected, lexemes = {}, {}, {}, {}
 	local line, position, length = 1, 1, #source
@@ -1356,6 +1370,61 @@ local function formatLuauSource(
 			table.insert(tokens[line], token)
 			consume(position + #token - 1, false, token)
 		end
+	end
+
+	if stripSemicolons then
+		local parseLexemes = {}
+		for _, token in ipairs(lexemes) do
+			if not (token.text == "literal" and string.sub(source, token.start, token.start) == "`") then
+				parseLexemes[#parseLexemes + 1] = token
+			end
+		end
+		for _, token in ipairs(templateTokens) do
+			parseLexemes[#parseLexemes + 1] = token
+		end
+		table.sort(parseLexemes, function(a, b)
+			return a.start < b.start
+		end)
+		local _, separators, parsed =
+			guessLuauVariableNames(source, parseLexemes, false, nil, { semicolons = true }, yieldIfDue)
+		local significant = {}
+		for _, token in ipairs(lexemes) do
+			if token.text ~= "comment" then
+				significant[#significant + 1] = token
+			end
+		end
+		local parts, start, stack = {}, 1, {}
+		local closing = { ["}"] = "{", [")"] = "(", ["]"] = "[" }
+		local newline = string.find(source, "\r\n", 1, true) and "\r\n" or "\n"
+		for index, token in ipairs(significant) do
+			local raw = token.text
+			if raw == ";" then
+				local nextToken = significant[index + 1]
+				local replacement
+				if separators[token.start] then
+					replacement = ","
+				elseif not parsed and #stack > 0 then
+					replacement = nil
+				elseif nextToken and nextToken.text == "(" then
+					replacement = nil
+				else
+					local gap = string.sub(source, token.finish + 1, nextToken and nextToken.start - 1 or #source)
+					replacement = not nextToken and "" or string.find(gap, "\n", 1, true) and "" or newline
+				end
+				if replacement ~= nil then
+					parts[#parts + 1] = string.sub(source, start, token.start - 1)
+					parts[#parts + 1] = replacement
+					start = token.finish + 1
+				end
+			end
+			if raw == "{" or raw == "(" or raw == "[" then
+				stack[#stack + 1] = raw
+			elseif closing[raw] and stack[#stack] == closing[raw] then
+				stack[#stack] = nil
+			end
+		end
+		parts[#parts + 1] = string.sub(source, start)
+		return (string.gsub(table.concat(parts), "^%s+", ""))
 	end
 
 	if normalizeTypes then
@@ -1744,11 +1813,14 @@ local function formatScriptSource(source, formatter, instance, guessNames, annot
 	local callback = formatter
 	if formatter == true then
 		callback = function(text)
+			if string.find(text, ";", 1, true) then
+				text = formatLuauSource(text, false, false, false, nil, false, false, yieldIfDue, true)
+			end
 			return formatLuauSource(text, false, false, false, nil, false, false, yieldIfDue)
 		end
 	end
 	local ok, formatted = pcall(callback, source, instance)
-	if ok and type(formatted) == "string" and (formatted ~= "" or source == "") then
+	if ok and type(formatted) == "string" and (formatted ~= "" or source == "" or formatter == true) then
 		return formatted
 	end
 	local reason = not ok and tostring(formatted) or "formatter returned " .. type(formatted)

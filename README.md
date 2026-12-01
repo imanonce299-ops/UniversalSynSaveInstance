@@ -133,12 +133,14 @@ The built-in formatter adds:
 For example, `local x=1;print(x)` becomes:
 
 ```lua
-local x = 1;
+local x = 1
 print(x)
 ```
 
 Formatting preserves token spelling, literal contents, Luau directives, and CRLF
-line endings. Name guessing only replaces resolved variable identifiers. Semicolons stay in place to preserve statement boundaries. This is
+line endings. Name guessing only replaces resolved variable identifiers. Unnecessary statement semicolons are removed, and table-field separators become
+commas. A separator is retained before a parenthesized statement when removing
+it could merge calls and change behavior. This is
 not a full parser: it does not wrap long expressions or expand every form of
 minified code. Interpolated strings keep their literal bytes while surrounding code receives
 spacing and indentation. Conditional expressions are protected spans during layout
@@ -415,3 +417,8 @@ that an executor or the Roblox process will never crash.
 ```powershell
 python tests/save_performance.py <path-to-luau.exe>
 ```
+
+Semicolon cleanup applies automatically to exported scripts. Quoted strings,
+long strings, and template contents retain their literal semicolons. On syntax
+the limited parser cannot classify, separators inside delimiters are retained
+conservatively. Raw source caches remain unchanged.
