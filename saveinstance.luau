@@ -2253,8 +2253,71 @@ do
 		pcall(fs.remove, pointer)
 	end
 
+	-- Bound retained key/source bytes and entry metadata, including on repeated runs.
+	function SaveTools.memoryCache(maxBytes, maxEntries)
+		maxBytes, maxEntries = maxBytes or 8 * 1024 * 1024, maxEntries or 512
+		local nodes, first, last = {}, nil, nil
+		local stats = { bytes = 0, entries = 0, limit = maxBytes, maxEntries = maxEntries }
+		local function remove(node)
+			if node.previous then node.previous.next = node.next else first = node.next end
+			if node.next then node.next.previous = node.previous else last = node.previous end
+			nodes[node.key] = nil
+			stats.bytes, stats.entries = stats.bytes - node.size, stats.entries - 1
+		end
+		local cache = setmetatable({}, {
+			__index = function(_, key) local node = nodes[key]; return node and node.value end,
+			__newindex = function(_, key, value)
+				if nodes[key] then remove(nodes[key]) end
+				if type(key) ~= "string" or type(value) ~= "string" then return end
+				local size = #key + #value
+				if size > maxBytes or maxEntries < 1 then return end
+				while first and (stats.bytes + size > maxBytes or stats.entries >= maxEntries) do remove(first) end
+				local node = { key = key, value = value, size = size, previous = last }
+				if last then last.next = node else first = node end
+				last, nodes[key] = node, node
+				stats.bytes, stats.entries = stats.bytes + size, stats.entries + 1
+			end,
+		})
+		return cache, stats
+	end
+
+	-- A timeout stops waiting; it cannot guarantee that an executor's native call
+	-- stopped. Share the outstanding-call state across reloads and never pile up
+	-- replacement workers while a timed-out call is still running.
+	function SaveTools.timeoutHandler(timeout, callback, timeoutMessage, scheduler, state)
+		return function(...)
+			if state.active then return false, (timeoutMessage or "Operation timed out") .. "; previous call is still running" end
+			local job = { thread = coroutine.running(), args = table.pack(...), waiting = true }
+			state.active = job
+			job.worker = scheduler.defer(function()
+				local args = job.args
+				job.args = nil
+				local ok, result = pcall(callback, table.unpack(args, 1, args.n))
+				args = nil
+				if state.active == job then state.active = nil end
+				if job.waiting then
+					job.waiting = false
+					if job.timer then pcall(scheduler.cancel, job.timer) end
+					local thread = job.thread
+					job.thread = nil
+					scheduler.defer(thread, ok, result)
+				end
+				job.worker = nil
+			end)
+			if timeout >= 0 then job.timer = scheduler.delay(timeout, function()
+				if not job.waiting then return end
+				job.waiting = false
+				local thread = job.thread
+				job.thread, job.timer = nil, nil
+				scheduler.defer(thread, false, timeoutMessage or "Operation timed out")
+			end) end
+			return coroutine.yield()
+		end
+	end
+
 	function SaveTools.scriptCache(fs, path, encode, decode, base64encode, onWarning, yieldIfDue)
-		local cache, index = {}, {}
+		local cache, index = {}, SaveTools.memoryCache()
+		local journalBytes, maxJournalBytes = 0, 16 * 1024 * 1024
 		local function remember(record)
 			assert(
 				type(record) == "table"
@@ -2270,6 +2333,11 @@ do
 		if fs.exists(path) then
 			local text = fs.read(path)
 			local position = 1
+			journalBytes = #text
+			if #text > maxJournalBytes then
+				local boundary = string.find(text, "\n", #text - maxJournalBytes + 1, true)
+				position, damaged = boundary and boundary + 1 or #text + 1, true
+			end
 			while position <= #text do
 				if yieldIfDue then
 					yieldIfDue()
@@ -2291,9 +2359,11 @@ do
 				position = finish + 1
 			end
 			if damaged then
-				fs.write(path, table.concat(lines))
+				local repaired = table.concat(lines)
+				fs.write(path, repaired)
+				journalBytes = #repaired
 				if onWarning then
-					onWarning("Recovered valid source checkpoints; ignored incomplete/corrupt records")
+					onWarning("Recovered bounded source checkpoints; omitted older, incomplete, or corrupt records")
 				end
 			end
 		end
@@ -2309,14 +2379,25 @@ do
 			if self.disabled then
 				return false
 			end
+			local written = true
 			local ok, failure = pcall(function()
 				local record =
 					{ version = 1, bytecode = key, source = source, hash = SaveTools.checksum(source, yieldIfDue) }
 				local line = encode(record) .. "\n"
-				if fs.append then
+				if #line > maxJournalBytes then
+					written = false
+					if onWarning then onWarning("Source checkpoint entry exceeds 16 MiB; retained only in exported output") end
+					return
+				end
+				if journalBytes + #line > maxJournalBytes then
+					fs.write(path, line)
+					journalBytes = #line
+				elseif fs.append then
 					fs.append(path, line)
+					journalBytes = journalBytes + #line
 				else
 					fs.write(path, (fs.exists(path) and fs.read(path) or "") .. line)
+					journalBytes = journalBytes + #line
 				end
 			end)
 			if not ok then
@@ -2325,7 +2406,7 @@ do
 					onWarning("Source checkpoint disabled: " .. tostring(failure))
 				end
 			end
-			return ok
+			return ok and written
 		end
 		return cache
 	end
@@ -6477,15 +6558,15 @@ end
 --- @field ReadMe boolean -- Deprecated compatibility option; ignored. The exporter no longer generates a README script. ___Default:___ false
 --- @field Decompile boolean -- Turn the compiled script back into source code (decompile). This replaces the `Source` of each [LuaSourceContainer] with decompiled code. If this is off, `Source` says decompiling is disabled. ___Default:___ true
 --- @field SaveBytecode boolean -- If the executor supports `getscriptbytecode`, add the compiled script data (bytecode) to `Source` as a comment. You can decompile it later. This respects `DecompileIgnore`. ___Default:___ false
---- @field DecompileTimeout number -- How many seconds one decompile call can take. If it takes longer, the script stops waiting and writes a timeout message in `Source`. Set to -1 to disable the timeout. ___Default:___ 10
+--- @field DecompileTimeout number -- Seconds to wait for decompile. A timed-out native call may keep running; further calls are skipped until it finishes, including across reloads. Set to -1 to wait without a timer. ___Default:___ 10
 --- @field BytecodeTimeout number -- How many seconds a `getscriptbytecode` call can take. If it takes longer, the script stops waiting and skips the bytecode for that script. Set to -1 to disable the timeout. ___Default:___ 3
 --- @field DecompileIgnore {Instance | string} | {[Instance | string]: boolean | {[string]: boolean}} -- Skip decompiling matched [Instance]s and their children. `Source` becomes a short ignored message. You can pass an [Instance], a class name, or `ClassName = {Name1, Name2}`. Set an [Instance] to `false` to skip only that instance, not its children. ___Default:___ {TextChatService}
 --- @field GuessVariableNames boolean -- Always enabled. Caller values are ignored. Guesses descriptive uN/vN local and parameter names using lexical scopes and collision checks; ambiguous names and unsupported syntax remain unchanged. Applies to SourceCache output without modifying cached values. ___Default:___ true
 --- @field FormatSource boolean -- Always enabled. Caller values (including custom functions) are ignored. Formats exported source, including SourceCache output. Unsupported constructs and errors retain the original source. Cached values remain unchanged. ___Default:___ true
 --- @field SourceCache {[Instance]: string} | false -- Source text to use for these scripts instead of decompiling them. The exported copy receives formatting and inferred names; the supplied cache stays unchanged. ___Default:___ false
 --- @field DecompileJobless boolean -- Only use scripts that are already in the decompile cache. Missing scripts get a short not-found message. This turns on `scriptcache`. ___Default:___ false
---- @field scriptcache boolean -- If the executor supports `getscriptbytecode`, cache decompiled code. This avoids decompiling the same script twice. The cache stays after the script reloads. ___Default:___ true
---- @field RecoverScriptsFromAssets boolean -- Recover the original `Source` of scripts that were published as assets. Changes made after publishing are not included. ___Default:___ true
+--- @field scriptcache boolean -- Cache raw decompiles with exact bytecode keys. The session cache retains at most 8 MiB of key/source bytes and 512 entries across reloads. Evicted entries can be decompiled again. ___Default:___ true
+--- @field RecoverScriptsFromAssets boolean -- Opt in to loading published assets to recover original source. This can allocate large model copies; opt-in retains at most eight asset trees and destroys temporary instances on read failures. Changes after publishing are not included. ___Default:___ false
 --- @field IsolatePlayers boolean -- Put every [Player] under a top-level `"Players"` Folder instead of inside the [Players] service. This turns on `SaveNotCreatable`. If both are on, this option is used instead of `IsolateLocalPlayer`. ___Default:___ false
 --- @field IsolateLocalPlayer boolean -- Save the LocalPlayer as a Folder named `"LocalPlayer"` instead of a [Player] object. This is ignored if `IsolatePlayers` is on. ___Default:___ false
 --- @field IsolateLocalPlayerCharacter boolean -- Save LocalPlayer.Character as a [Model] named `"LocalPlayer Character"`. This saves the character even when characters are normally skipped. ___Default:___ false
@@ -6652,7 +6733,7 @@ local function synsaveinstance(...)
 		Decompile = true,
 		DecompileTimeout = 10,
 		DecompileJobless = false,
-		RecoverScriptsFromAssets = true,
+		RecoverScriptsFromAssets = false,
 		-- decomptype = "",
 		scriptcache = true,
 		SaveBytecode = false,
@@ -7519,63 +7600,10 @@ local function synsaveinstance(...)
 	end
 
 	local function makeTimeoutHandler(timeout, f, timeout_return)
-		if timeout < 0 then
-			return function(...)
-				return pcall(f, ...)
-			end
-		end
-
-		local worker
-		local pendingJob
-
-		local function spawnWorker()
-			return task.spawn(function()
-				while true do
-					while not pendingJob do
-						task.wait()
-					end
-
-					local job = pendingJob
-					pendingJob = nil
-
-					local ok, result = pcall(f, unpack(job.args))
-
-					if job.isCancelled then
-						return -- this worker is retired
-					end
-
-					task.cancel(job.timeoutThread)
-
-					local thread = job.thread
-					while coroutine.status(thread) ~= "suspended" do
-						task.wait()
-					end
-
-					coroutine.resume(thread, ok, result)
-				end
-			end)
-		end
-
-		return function(...)
-			local thread = coroutine.running()
-			local job = {
-				thread = thread,
-				args = { ... },
-			}
-
-			job.timeoutThread = task.delay(timeout, function()
-				job.isCancelled = true
-				worker = nil -- retire this worker; a fresh one spawns for the next call
-				coroutine.resume(thread, nil, timeout_return)
-			end)
-
-			if not worker then
-				worker = spawnWorker()
-			end
-			pendingJob = job
-
-			return coroutine.yield()
-		end
+		USSI.NativeCallStates = USSI.NativeCallStates or setmetatable({}, { __mode = "k" })
+		local state = USSI.NativeCallStates[f]
+		if not state then state = {}; USSI.NativeCallStates[f] = state end
+		return SaveTools.timeoutHandler(timeout, f, timeout_return, task, state)
 	end
 
 	local decompileIgnoreMap = {}
@@ -7603,7 +7631,7 @@ local function synsaveinstance(...)
     if OPTIONS.Resume and not getscriptbytecode then report:Warn("Persistent source recovery requires getscriptbytecode; prepared output recovery is still available") end
     if OPTIONS.Resume and checkpointFS then
         local ok, cache = pcall(SaveTools.scriptCache, checkpointFS,
-            USSI_FOLDER .. "SOURCE_" .. game.PlaceId .. ".jsonl", encodeJSON, decodeJSON, base64encode,
+            USSI_FOLDER .. "SOURCE_" .. game.PlaceId .. ".jsonl", encodeJSON, decodeJSON, function(raw) return base64encode(raw) end,
             function(message) report:Warn(message) end, yieldIfDue)
         if ok then persistentSourceCache = cache else report:Warn("Source checkpoint unavailable: " .. tostring(cache)) end
     end
@@ -7615,10 +7643,11 @@ local function synsaveinstance(...)
 		OPTIONS.scriptcache = true
 	end
 	local ScriptCache = (OPTIONS.scriptcache or OPTIONS.Resume) and getscriptbytecode
+	if not ScriptCache then USSI.ScriptCache, USSI.ScriptCacheStats = nil, nil end
 	local ldeccache = ScriptCache and USSI.ScriptCache
 
-	if ScriptCache and not ldeccache then
-		ldeccache = {}
+	if ScriptCache and (not ldeccache or not USSI.ScriptCacheStats) then
+		ldeccache, USSI.ScriptCacheStats = SaveTools.memoryCache()
 		USSI.ScriptCache = ldeccache
 	end
 
@@ -7765,14 +7794,18 @@ local function synsaveinstance(...)
 			return false
 		end
 		local key = nodeKey(loaded)
-		local root = assetNodeTree(loaded)
+		local success, root = pcall(assetNodeTree, loaded)
 		loaded:Destroy()
+		if not success then return false end
 		return { children = { [key] = root } }
 	end
 
 	local function sourceFromAsset(assetId, chain)
 		local node = sourceAssetCache[assetId]
 		if node == nil then
+			local count = 0
+			for _ in pairs(sourceAssetCache) do count = count + 1 end
+			if count >= 8 then table.clear(sourceAssetCache) end
 			node = loadTree(assetId)
 			sourceAssetCache[assetId] = node
 		end
