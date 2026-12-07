@@ -2866,33 +2866,32 @@ do
 	)()
 end
 
+-- BEGIN STARTUP CAPABILITIES
+-- Resolve documented names only. Do not walk unrelated globals, run search
+-- queries, or deliberately overflow the stack to discover API functions.
 local global_container
 do
-	local filename = "UniversalMethodFinder"
-
-	local finder
-	finder, global_container = loadstring(
-		game:HttpGet("https://raw.githubusercontent.com/imanonce299-ops/SomeHub/5707267b4e091f550e67da98a7e050106324770e/UniversalMethodFinder.luau", true),
-		filename
-	)()
-
-	finder({
-		-- request = 'string.find(...,"request",nil,true) and not string.find(...,"internal",nil,true)',
-		base64encode = 'local a={...}local b=a[1]local function c(a,b)return string.find(a,b,nil,true)end;return c(b,"encode")and(c(b,"base64")or c(string.lower(tostring(a[2])),"base64"))',
-		base64decode = 'local a={...}local b=a[1]local function c(a,b)return string.find(a,b,nil,true)end;return c(b,"decode")and(c(b,"base64")or c(string.lower(tostring(a[2])),"base64"))',
-		-- cloneref = 'string.find(...,"clone",nil,true) and string.find(...,"ref",nil,true)',
-		-- decompile = '(string.find(...,"decomp",nil,true) and string.sub(...,#...) ~= "s")',
-		gethiddenproperty = 'string.find(...,"get",nil,true) and string.find(...,"h",nil,true) and string.find(...,"prop",nil,true) and string.sub(...,#...) ~= "s"',
-		gethui = 'string.find(...,"get",nil,true) and string.find(...,"h",nil,true) and string.find(...,"ui",nil,true)',
-		-- getcon = 'string.find(...,"get",nil,true) and (string.find(...,"conn",nil,true) or string.find(...,"sig",nil,true)) and string.sub(...,#(...))=="s"',
-		getnilinstances = 'string.find(...,"nil",nil,true) and string.find(...,"get",nil,true) and string.sub(...,#...) == "s"', -- ! Could match some unwanted stuff
-		getscriptbytecode = 'string.find(...,"get",nil,true) and string.find(...,"script",nil,true) and string.find(...,"bytecode",nil,true)', --  or string.find(...,"dump",nil,true) and string.find(...,"string",nil,true) due to Fluxus (dumpstring returns a function)
-		-- hash = 'local a={...}local b=a[1]local function c(a,b)return string.find(a,b,nil,true)end;return c(b,"hash")and c(string.lower(tostring(a[2])),"crypt")',
-		protectgui = 'string.find(...,"protect",nil,true) and string.find(...,"ui",nil,true) and not string.find(...,"un",nil,true)',
-		setrbxclipboard = 'string.find(...,"set",nil,true) and string.find(...,"rbx",nil,true) and string.find(...,"clipboard",nil,true)',
-		-- setthreadidentity = 'string.find(...,"identity",nil,true) and string.find(...,"set",nil,true)',
-	}, true, 10)
+	local function callable(value)
+		return type(value) == "function" and value or nil
+	end
+	local function member(container, name)
+		return type(container) == "table" and rawget(container, name) or nil
+	end
+	local base64 = member(crypt, "base64")
+	global_container = {
+		base64encode = callable(base64encode) or callable(member(crypt, "base64encode"))
+			or callable(member(base64, "encode")),
+		base64decode = callable(base64decode) or callable(member(crypt, "base64decode"))
+			or callable(member(base64, "decode")),
+		gethiddenproperty = callable(gethiddenproperty),
+		gethui = callable(gethui),
+		getnilinstances = callable(getnilinstances),
+		getscriptbytecode = callable(getscriptbytecode),
+		protectgui = callable(protectgui) or callable(member(syn, "protect_gui")),
+		setrbxclipboard = callable(setrbxclipboard),
+	}
 end
+-- END STARTUP CAPABILITIES
 
 local identify_executor = identifyexecutor or getexecutorname or whatexecutor
 
