@@ -15,7 +15,7 @@ game's kick; reproduce that check in your own Studio test place to diagnose it.
 
 ```lua
 local Params = {
- RepoURL = "https://raw.githubusercontent.com/imanonce299-ops/UniversalSynSaveInstance/63e73ec2eb4aad1d808fb0e3d9278b6eb9fc172f/",
+ RepoURL = "https://raw.githubusercontent.com/imanonce299-ops/UniversalSynSaveInstance/0e0d3d0d64f4127e8fff551a638c1f49d8e9aa5e/",
  SSI = "saveinstance",
 }
 local synsaveinstance = loadstring(game:HttpGet(Params.RepoURL .. Params.SSI .. ".luau", true), Params.SSI)()
@@ -76,7 +76,12 @@ Reports use UTC capture/completion timestamps.
 that work even after reloading the exporter. Source reuse also requires the executor's
 `getscriptbytecode` API; prepared-file recovery does not need it. Failed or syntactically invalid
 outputs are not cached as successes, so a fresh capture retries them. Incomplete
-or corrupt source records are discarded while valid records are retained.
+or corrupt source records are discarded while valid recent records are retained.
+The in-memory checkpoint index retains at most 8 MiB of key/source bytes and 512
+entries. The source journal rotates at 16 MiB; older records may need decompiling
+again. Entries exceeding the journal budget remain in the exported output but
+are not checkpointed. An oversized journal from an older version must still be
+read once because executor filesystem APIs do not generally support range reads.
 
 Before writing a file, the exporter stages a complete, validated output snapshot
 in local segments and commits a journal whose updates are also readback-checked. If final writing is interrupted, rerun
@@ -404,6 +409,15 @@ added to this repository.
 
 Save responsiveness and memory use:
 
+- A decompiler/bytecode timeout stops waiting without spawning a replacement call
+  while the original native call remains active. Outstanding-call state is shared
+  across exporter reloads; later scripts report the unavailable result until that
+  call finishes. Idle polling workers are no longer kept alive.
+- The session source cache retains at most 8 MiB of bytecode/source bytes and 512
+  entries. Older unbounded session caches are replaced on the first updated run.
+- `RecoverScriptsFromAssets` now defaults to `false`, avoiding extra published
+  model loads during normal export. Opting in retains at most eight asset trees
+  and destroys temporary loaded instances even when source-tree extraction fails.
 - `WorkTimeBudget` defaults to 0.008 seconds and is independent of `ShowStatus`.
   Formatting, checksums, source-cache loading, terrain archive encoding, collection,
   and encoding cooperate with frame scheduling. The status label still refreshes
@@ -425,6 +439,7 @@ that an executor or the Roblox process will never crash.
 
 ```powershell
 python tests/save_performance.py <path-to-luau.exe>
+lua tests/decompiler_memory.lua
 ```
 
 Semicolon cleanup applies automatically to exported scripts. Quoted strings,
