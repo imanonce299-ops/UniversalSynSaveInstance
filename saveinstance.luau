@@ -6593,7 +6593,7 @@ end
 	Save the current place, one [Instance], or a group of [Instance]s. Example:
 	```lua
 	local Params = {
-		RepoURL = "https://raw.githubusercontent.com/imanonce299-ops/UniversalSynSaveInstance/12b32d616706b16da063025b3111f778c6845065/",
+		RepoURL = "https://raw.githubusercontent.com/imanonce299-ops/UniversalSynSaveInstance/63e73ec2eb4aad1d808fb0e3d9278b6eb9fc172f/",
 		SSI = "saveinstance",
 	}
 

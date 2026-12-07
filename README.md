@@ -3,13 +3,19 @@
 # Loadstring
 
 This loader runs a fixed version of the exporter, including the terrain and
-readability changes on the PR. Its four executable dependency downloads are also
+readability changes on the PR. Its three executable dependency downloads are also
 pinned to reviewed commits in repositories owned by `imanonce299-ops`.
 See [DEPENDENCIES.md](DEPENDENCIES.md) for the copies and review scope.
 
+Startup resolves explicit API names without searching unrelated global tables or
+deliberately overflowing the stack. Missing APIs use existing fallbacks or are
+reported as unavailable. Unusual executor aliases that the old scanner guessed
+are no longer selected. This change does not establish the cause of a particular
+game's kick; reproduce that check in your own Studio test place to diagnose it.
+
 ```lua
 local Params = {
- RepoURL = "https://raw.githubusercontent.com/imanonce299-ops/UniversalSynSaveInstance/12b32d616706b16da063025b3111f778c6845065/",
+ RepoURL = "https://raw.githubusercontent.com/imanonce299-ops/UniversalSynSaveInstance/63e73ec2eb4aad1d808fb0e3d9278b6eb9fc172f/",
  SSI = "saveinstance",
 }
 local synsaveinstance = loadstring(game:HttpGet(Params.RepoURL .. Params.SSI .. ".luau", true), Params.SSI)()
@@ -330,6 +336,8 @@ lua tests/save_progress.lua
 lua tests/save_tools.lua
 lua tests/asset_maps.lua
 python tests/serializer_integration.py /path/to/luau
+python tests/startup_capabilities.py /path/to/luau
+python tests/dependency_pins.py
 ```
 
 The integration test executes the actual binary/XML emitters with Luau's buffer
