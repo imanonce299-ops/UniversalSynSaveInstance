@@ -15,7 +15,7 @@ game's kick; reproduce that check in your own Studio test place to diagnose it.
 
 ```lua
 local Params = {
- RepoURL = "https://raw.githubusercontent.com/imanonce299-ops/UniversalSynSaveInstance/0e0d3d0d64f4127e8fff551a638c1f49d8e9aa5e/",
+ RepoURL = "https://raw.githubusercontent.com/imanonce299-ops/UniversalSynSaveInstance/4c960fc636b32a782f6c529540d2466c23939cca/",
  SSI = "saveinstance",
 }
 local synsaveinstance = loadstring(game:HttpGet(Params.RepoURL .. Params.SSI .. ".luau", true), Params.SSI)()
@@ -114,14 +114,23 @@ files. Source checkpoints remain available for subsequent captures.
 
 ## Nil instances
 
-`NilInstances` is always enabled, including model saves. `NilInstances = false`,
-case variations, and the `SaveNil` / `SaveNilInstances` aliases cannot disable it.
+`NilInstances` defaults to enabled, including model saves. Set `NilInstances = false`
+to exclude parentless objects. Case variations and the `SaveNil` / `SaveNilInstances`
+aliases respect the supplied value.
 Parentless objects are included in the `Workspace.Nil Instances` container when the executor
 provides `getnilinstances`. This also enables the existing non-creatable-instance
 handling. Temporary terrain snapshots stay under `TerrainData` and are excluded
 from this second container.
 
 ## Luau source formatting
+
+The `maps_only.lua` preset saves Workspace (including native Terrain), Lighting,
+and MaterialService as a place file. It excludes scripts, generated TerrainData
+modules, generated SaveReport modules, and nil instances. It also ignores existing
+folders named `Nil Instances`. `SaveTerrainData = false` disables the extra terrain
+archive/modules; it does not disable native Terrain properties. Native terrain
+capture still depends on the data available to the client and executor.
+The preset starts a fresh snapshot rather than replaying a previous full export.
 
 Source formatting and inferred variable names are always enabled for binary and
 XML saves. No options are required:
